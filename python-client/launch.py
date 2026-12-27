@@ -1,4 +1,5 @@
 import asyncio
+import argparse
 import json
 import os
 import sys
@@ -42,17 +43,38 @@ def run_socket_async(host: str, port: int):
 
 
 def main():
-    cfg = load_config()
-    transport = cfg.get("transport", "socket_sync").lower()
+    parser = argparse.ArgumentParser(description='Silksong PPO trainer')
+    parser.add_argument('--config', default='server_config.json')
+    parser.add_argument('--transport', choices=['socket_sync', 'socket_async', 'socket_parallel'])
+    parser.add_argument('--num-envs', type=int)
+    parser.add_argument('--port', type=int)
+    args = parser.parse_args()
+    cfg = load_config(args.config)
+    import training_tracking
+    training_tracking.configure(cfg.get("tracking", {}))
+    transport = args.transport or cfg.get("transport", "socket_sync").lower()
     host = cfg.get("host", "localhost")
-    port = int(cfg.get("port", 8000))
+    port = args.port or int(cfg.get("port", 8000))
 
-    if transport == "socket_sync":
+    if transport == 'socket_parallel':
+        from socket_server_parallel import ParallelRLSocketServer
+        settings = cfg.get('parallel', {})
+        server = ParallelRLSocketServer(host, port,
+            num_envs=args.num_envs if args.num_envs is not None else int(settings.get('num_envs', 1)),
+            rollout_steps=int(settings.get('rollout_steps', 2048)),
+            inference_batch_ms=float(settings.get('inference_batch_ms', 1)),
+            torch_threads=int(settings.get('torch_threads', 1)),
+            device=settings.get('device', 'cpu'))
+        try:
+            asyncio.run(server.start())
+        except KeyboardInterrupt:
+            pass
+    elif transport == "socket_sync":
         run_socket_sync(host, port)
     elif transport == "socket_async":
         run_socket_async(host, port)
     else:
-        print(f"[Launcher] Unknown transport '{transport}'. Expected one of socket_sync|socket_async.")
+        print(f"[Launcher] Unknown transport '{transport}'. Expected socket_sync, socket_async or socket_parallel.")
         sys.exit(1)
 
 

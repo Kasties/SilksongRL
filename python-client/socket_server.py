@@ -2,6 +2,7 @@ import socket
 import struct
 import json
 import time
+import training_tracking
 from enum import IntEnum
 from typing import Optional, Dict, Any
 
@@ -60,6 +61,7 @@ class RLSocketServer:
         finally:
             if self.conn:
                 self.conn.close()
+            training_tracking.finish()
             print("[SocketServer] Client disconnected")
 
     def receive_message(self):
@@ -130,7 +132,9 @@ class RLSocketServer:
             observation_type=observation_type,
             vector_obs_size=vector_obs_size,
             visual_w=visual_width,
-            visual_h=visual_height
+            visual_h=visual_height,
+            reward_parameters=payload.get("reward_parameters"),
+            outcome_version=payload.get("outcome_version", 0)
         )
 
         response = {
@@ -154,7 +158,9 @@ class RLSocketServer:
         next_state = payload['next_state']
         done = payload['done']
 
-        rl_store_transition(state, action, reward, next_state, done)
+        rl_store_transition(state, action, reward, next_state, done,
+                            payload.get("reward_components"), payload.get("outcome"),
+                            payload.get("outcome_reason", "unknown"))
         self.send_message(MessageType.TRANSITION_ACK, {'success': True})
 
 

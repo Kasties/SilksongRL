@@ -1,4 +1,5 @@
 import os
+import training_tracking
 from typing import Optional, Dict, Any, List, Tuple
 
 import gymnasium as gym
@@ -84,7 +85,11 @@ def initialize_model(
     observation_type: str = "vector",
     vector_obs_size: int = None,
     visual_w: int = 0,
-    visual_h: int = 0
+    visual_h: int = 0,
+    reward_parameters: Optional[Dict[str, Any]] = None,
+    outcome_version: int = 0,
+    device: str = "cpu",
+    start_tracking: bool = True,
 ) -> Dict[str, Any]:
     """Initialize or load model; returns metadata about the initialization."""
     global model, obs_dim, action_shape, current_boss, obs_type, vector_obs_dim
@@ -131,7 +136,7 @@ def initialize_model(
         model = CustomPPO.load(
             checkpoint_path,
             env=env,
-            device="cpu",
+            device=device,
         )
         checkpoint_loaded = True
     else:
@@ -152,6 +157,7 @@ def initialize_model(
             gae_lambda=0.95,
             max_grad_norm=0.5,
             policy_kwargs=policy_kwargs,
+            device=device,
         )
         checkpoint_loaded = False
         
@@ -159,6 +165,22 @@ def initialize_model(
         os.makedirs(model_dir, exist_ok=True)
         model.save(checkpoint_path.replace(".zip", ""))
         print(f"[RLCore] Saved initial checkpoint: {checkpoint_path}")
+
+    metadata = {
+        "boss": boss_name, "observation_type": observation_type,
+        "observation_size": obs_size, "vector_obs_size": vector_obs_size,
+        "visual_width": visual_w, "visual_height": visual_h,
+        "action_space": action_space_shape, "checkpoint_loaded": checkpoint_loaded,
+        "reward_parameters": reward_parameters or {},
+        "reward_breakdown_available": bool(reward_parameters),
+        "outcome_version": outcome_version,
+        "ppo": {key: getattr(model, key) for key in (
+            "n_steps", "batch_size", "n_epochs", "gamma", "gae_lambda", "ent_coef", "vf_coef", "max_grad_norm")},
+        "learning_rate": float(model.lr_schedule(1)),
+        "clip_range": float(model.clip_range(1)),
+    }
+    if start_tracking:
+        training_tracking.start(metadata, model.episodes_completed)
 
     return {
         "initialized": True,
@@ -191,7 +213,7 @@ def get_action(state: List[float]) -> List[int]:
     return action.tolist()
 
 
-def store_transition(state: List[float], action: List[int], reward: float, next_state: List[float], done: bool) -> None:
+def store_transition(state: List[float], action: List[int], reward: float, next_state: List[float], done: bool, reward_components=None, outcome=None, outcome_reason="unknown") -> None:
     if model is None:
         raise ValueError("Model not initialized")
     if len(state) != obs_dim or len(next_state) != obs_dim:
@@ -202,5 +224,7 @@ def store_transition(state: List[float], action: List[int], reward: float, next_
     obs = _convert_to_obs(state)
     next_obs = _convert_to_obs(next_state)
     model.store_transition(obs, action, reward, next_obs, done)
+    if training_tracking.tracker:
+        training_tracking.tracker.transition(reward, done, next_obs, reward_components, outcome, outcome_reason)
 
 

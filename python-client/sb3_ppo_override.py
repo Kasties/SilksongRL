@@ -1,4 +1,5 @@
 import os
+import training_tracking
 import numpy as np
 import torch
 from stable_baselines3 import PPO
@@ -202,15 +203,14 @@ class CustomPPO(PPO):
             last_values = self.policy.predict_values(next_obs_t)
 
         self.rollout_buffer.compute_returns_and_advantage(
-            last_values=last_values, dones=np.array([False])
+            last_values=last_values, dones=np.array([self.last_done])
         )
 
         self.train()
         self.rollout_buffer.reset()
         self.times_trained += 1
   
-        self.episodes_completed += 1
-        self.episode_rewards.append(self.current_episode_reward)
-        self.current_episode_reward = 0.0
+        if training_tracking.tracker:
+            training_tracking.tracker.training(self.times_trained, self.logger.name_to_value)
         
 

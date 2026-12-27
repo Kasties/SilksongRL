@@ -2,197 +2,173 @@ using UnityEngine;
 
 namespace SilksongRL
 {
-    /// <summary>
-    /// Manages the lifecycle of training episodes including death detection,
-    /// reset sequences, and state transitions.
-    /// </summary>
+    // A missing object is an interrupted fight, never evidence of a victory.
     public class TrainingEpisodeManager
     {
-        // Episode state machine
-        public enum EpisodeState
-        {
-            Training,        // Normal training mode
-            HeroDead,        // Hero died, need to reset
-            BossDead,        // Boss died, need to reset
-            HeroStuck        // Hero stuck (e.g., below ground), need to force reset
+        public enum EpisodeState 
+        { 
+            Training, 
+            HeroDead, 
+            BossDead, 
+            HeroStuck, 
+            Interrupted 
         }
 
-        public EpisodeState CurrentState { get; private set; }
+        public EpisodeState CurrentState { get; private set; } = EpisodeState.Training;
+        public string OutcomeReason { get; private set; } = "none";
+        public bool HasLiveEncounter => armed;
 
-        private IBossEncounter encounter;
-        
-        private int previousHeroHealth = 10;
-
-        // TO DO 
-        // MAKE STUCK STEP THRESHOLD CONFIGURABLE BY EACH ENCOUNTER
+        private readonly IBossEncounter encounter;
+        private bool armed;
+        private bool heroDeathObserved;
+        private bool bossDeathObserved;
         private const int STUCK_STEP_THRESHOLD = 5000;
-        private int consecutiveStuckSteps = 0;
-        
-        private bool hasTriggeredReset = false;
-        private bool hasPressedF5 = false;
-        private float resetSequenceStartTime = 0f;
-        private float resetDelayDuration = 0.5f; // Delay before pressing F5
+        private int consecutiveStuckSteps;
+        private bool resetStarted;
+        private bool sawReset;
+        private int endingBossId;
+        private float nextResetAttempt;
 
-        public System.Action<KeyCode> OnSimulateKeyPress;
+        public System.Func<bool> OnRequestReset;
         public System.Action OnResetComplete;
 
-        public TrainingEpisodeManager(IBossEncounter encounter)
-        {
-            this.encounter = encounter;
-            CurrentState = EpisodeState.Training;
+        public TrainingEpisodeManager(IBossEncounter encounter) 
+        { 
+            this.encounter = encounter; 
         }
 
-        /// <summary>
-        /// Updates the episode state based on current game conditions.
-        /// Should be called every fixed update.
-        /// </summary>
-        public void UpdateEpisodeState(HeroController hero, HealthManager boss)
+        public void ObserveHeroDeath()
         {
-            if (hero == null)
-                return;
-
-            int currentHeroHealth = hero.playerData.health;
-
-            if (CurrentState == EpisodeState.Training)
+            if (armed && CurrentState == EpisodeState.Training)
             {
-                if (encounter.IsHeroStuck(hero))
+                heroDeathObserved = true;
+            }
+        }
+
+        public void ObserveBossDeath()
+        {
+            if (armed && CurrentState == EpisodeState.Training)
+            {
+                bossDeathObserved = true;
+            }
+        }
+
+        public void UpdateEpisodeState(HeroController hero, HealthManager boss, bool loading = false)
+        {
+            if (CurrentState != EpisodeState.Training) return;
+
+            bool live = hero != null && boss != null && hero.playerData.health > 0 && boss.hp > 0 && !hero.cState.dead;
+            if (!armed)
+            {
+                // Do not turn startup/menu/loading or an already-dead savestate into an episode.
+                if (live && !loading)
                 {
-                    consecutiveStuckSteps++;
-                    if (consecutiveStuckSteps >= STUCK_STEP_THRESHOLD)
+                    armed = true;
+                }
+                return;
+            }
+
+            if (heroDeathObserved || (hero != null && (hero.playerData.health <= 0 || hero.cState.dead)))
+            {
+                End(EpisodeState.HeroDead, "hero_lethal_damage", boss);
+            }
+            else if (bossDeathObserved)
+            {
+                End(EpisodeState.BossDead, "boss_lethal_damage", boss);
+            }
+            else if (loading)
+            {
+                End(EpisodeState.Interrupted, "savestate_reload", boss);
+            }
+            else if (boss != null && boss.hp <= 0)
+            {
+                End(EpisodeState.BossDead, "boss_zero_hp", boss);
+            }
+            else if (hero == null || boss == null)
+            {
+                End(EpisodeState.Interrupted, "combatant_missing", boss);
+            }
+            else if (encounter != null && encounter.IsHeroStuck(hero))
+            {
+                if (++consecutiveStuckSteps >= STUCK_STEP_THRESHOLD)
+                {
+                    End(EpisodeState.HeroStuck, "hero_stuck", boss);
+                }
+            }
+            else
+            {
+                consecutiveStuckSteps = 0;
+            }
+        }
+
+        private void End(EpisodeState state, string reason, HealthManager boss)
+        {
+            CurrentState = state;
+            OutcomeReason = reason;
+            endingBossId = boss != null ? boss.GetInstanceID() : 0;
+            RLManager.StaticLogger?.LogInfo($"[TrainingEpisodeManager] Episode ended: {state} ({reason})");
+        }
+
+        public bool HandleResetSequence(HeroController hero, HealthManager boss, bool loading = false)
+        {
+            if (CurrentState == EpisodeState.Training) return false;
+
+            if (!resetStarted) 
+            { 
+                resetStarted = true; 
+                nextResetAttempt = Time.unscaledTime; 
+            }
+
+            if (loading || boss == null || hero == null) 
+            {
+                sawReset = true;
+            }
+
+            if (loading) return true;
+
+            // Clear cState.dead if hero health has been restored by savestate reload
+            if (hero != null && hero.playerData.health > 0 && hero.cState.dead && sawReset)
+            {
+                hero.cState.dead = false;
+            }
+
+            bool ready = hero != null && boss != null && hero.playerData.health > 0 && !hero.cState.dead && boss.hp > 0;
+            
+            // Complete reset if ready and either instance ID changed or we saw a reload
+            if (ready && (sawReset || (boss.GetInstanceID() != endingBossId)))
+            {
+                ResetEpisode();
+                return false;
+            }
+
+            if (Time.unscaledTime >= nextResetAttempt)
+            {
+                nextResetAttempt = Time.unscaledTime + 0.25f;
+                if (OnRequestReset != null)
+                {
+                    if (OnRequestReset.Invoke())
                     {
-                        CurrentState = EpisodeState.HeroStuck;
-                        RLManager.StaticLogger?.LogInfo($"[TrainingEpisodeManager] Hero stuck for {consecutiveStuckSteps} steps - triggering reset");
-                        consecutiveStuckSteps = 0;
+                        sawReset = true;
+                        RLManager.StaticLogger?.LogInfo("[TrainingEpisodeManager] Quickslot reload started");
                     }
                 }
                 else
                 {
-                    consecutiveStuckSteps = 0;
-                }
-
-                // If the boss is null, it means the boss has died
-                // This is a guarantee as with the new SaveState respawn
-                // handling the boss does not go null in between as it did before
-                if (boss == null)
-                {
-                    CurrentState = EpisodeState.BossDead;
-                    RLManager.StaticLogger?.LogInfo($"[TrainingEpisodeManager] Boss died detected - boss is null");
-                    consecutiveStuckSteps = 0; // Reset stuck counter on death
-                }
-                // If the hero's health has increased AND the boss is at max HP, 
-                // it means the hero has died. 
-                // NOTE: This would work even with an action space that has healing
-                // since for the hero to be able to heal, they must have dealt some
-                // damage to the boss first. (This is not true if you start the encounter
-                // with full silk. So like. Don't do that. This might also not work with 
-                // bosses like First Sinner that can heal but I don't care right now)
-                else if (previousHeroHealth < currentHeroHealth && boss.hp == encounter.GetMaxHP())
-                {
-                    CurrentState = EpisodeState.HeroDead;
-                    RLManager.StaticLogger?.LogInfo($"[TrainingEpisodeManager] Hero died detected - health jumped from {previousHeroHealth} to {currentHeroHealth} and boss is at max HP");
+                    RLManager.StaticLogger?.LogWarning("[TrainingEpisodeManager] OnRequestReset is not hooked!");
                 }
             }
 
-
-            previousHeroHealth = currentHeroHealth;
+            return true;
         }
 
-        /// <summary>
-        /// Handles the reset sequence. Returns true if reset is in progress (skip normal step processing).
-        /// </summary>
-        public bool HandleResetSequence(HeroController hero, HealthManager boss)
-        {
-            switch (CurrentState)
-            {
-                case EpisodeState.HeroDead:
-                    ResetEpisode();
-                    return true;
-
-                case EpisodeState.BossDead:
-                    return HandleDeathReset(hero, boss, "Boss defeated");
-
-                case EpisodeState.HeroStuck:
-                    return HandleStuckReset(hero, boss);
-
-                default:
-                    return false;
-            }
-        }
-
-        /// <summary>
-        /// Resets the episode manager state after a successful reset.
-        /// </summary>
         public void ResetEpisode()
         {
             CurrentState = EpisodeState.Training;
-            hasTriggeredReset = false;
-            hasPressedF5 = false;
-            previousHeroHealth = 10;
+            OutcomeReason = "none";
+            armed = heroDeathObserved = bossDeathObserved = false;
+            resetStarted = sawReset = false;
             consecutiveStuckSteps = 0;
-            
-            RLManager.StaticLogger?.LogInfo("[TrainingEpisodeManager] Episode reset complete, resuming training");
-            
             OnResetComplete?.Invoke();
-        }
-
-        private bool HandleDeathReset(HeroController hero, HealthManager boss, string reason)
-        {
-            if (!hasTriggeredReset)
-            {
-                hasTriggeredReset = true;
-                resetSequenceStartTime = Time.time;
-                RLManager.StaticLogger?.LogInfo($"[TrainingEpisodeManager] {reason} - starting automatic reset sequence...");
-            }
-            
-            // Wait for delay, then press reset (F5)
-            // Delay is necessary because immediate press would often break the game
-            if (hasTriggeredReset && Time.time - resetSequenceStartTime >= resetDelayDuration)
-            {
-                if (boss != null)
-                {
-                    RLManager.StaticLogger?.LogInfo("[TrainingEpisodeManager] Boss respawned - reset complete");
-                    ResetEpisode();
-                    return false;
-                }
-                
-                // Boss not present yet, press F5 if we haven't recently
-                // (We check every frame but only press once per reset delay period)
-                if (Time.time - resetSequenceStartTime >= resetDelayDuration && 
-                    Time.time - resetSequenceStartTime < resetDelayDuration + 0.1f)
-                {
-                    OnSimulateKeyPress?.Invoke(KeyCode.F5);
-                    RLManager.StaticLogger?.LogInfo("[TrainingEpisodeManager] F5 pressed");
-                }
-            }
-            
-            return true;
-        }
-
-        private bool HandleStuckReset(HeroController hero, HealthManager boss)
-        {
-            if (!hasTriggeredReset)
-            {
-                hasTriggeredReset = true;
-                resetSequenceStartTime = Time.time;
-                RLManager.StaticLogger?.LogInfo("[TrainingEpisodeManager] Hero stuck - starting automatic reset sequence...");
-            }
-            
-            if (!hasPressedF5 && Time.time - resetSequenceStartTime >= resetDelayDuration)
-            {
-                OnSimulateKeyPress?.Invoke(KeyCode.F5);
-                hasPressedF5 = true;
-                RLManager.StaticLogger?.LogInfo("[TrainingEpisodeManager] F5 pressed, waiting for boss respawn...");
-            }
-            
-            if (hasPressedF5 && boss != null)
-            {
-                RLManager.StaticLogger?.LogInfo("[TrainingEpisodeManager] Boss respawned after stuck reset - reset complete");
-                ResetEpisode();
-                return false;
-            }
-            
-            return true;
         }
     }
 }
-

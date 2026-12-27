@@ -4,12 +4,15 @@ using HarmonyLib;
 using UnityEngine;
 using System;
 using System.Threading.Tasks;
+using System.Collections;
+using System.Globalization;
 using HutongGames.PlayMaker.Actions;
 using UnityEngine.SceneManagement;
 
 namespace SilksongRL
 {
-    [BepInPlugin("silksongrl", "SilksongRL", "1.0.0")]
+    [BepInPlugin("silksongrl", "SilksongRL", "1.1.1")]
+    [BepInDependency("io.github.hk-speedrunning.debugmod", BepInDependency.DependencyFlags.SoftDependency)]
     public class RLManager : BaseUnityPlugin
     {
         // Config entries
@@ -18,6 +21,14 @@ namespace SilksongRL
         private ConfigEntry<string> configTargetBoss;
         private ConfigEntry<float> configStepInterval;
         private ConfigEntry<bool> configEvalMode;
+        private ConfigEntry<float> configTrainingSpeed;
+        private readonly TrainingClock trainingClock = new TrainingClock();
+        private bool clientInitialized;
+        private bool connecting;
+        private const float RECONNECT_TIMEOUT_SECONDS = 120f;
+        private int controlGeneration;
+        private float lastEpisodeFixedTime = -1f;
+        private bool autoStartAttempted;
 
         public static bool isAgentControlEnabled = false;
         private bool isInEval;
@@ -38,11 +49,28 @@ namespace SilksongRL
             currentEncounter?.GetActionSpaceType() ?? ActionSpaceType.Basic;
         
         private TrainingEpisodeManager episodeManager;
+        private static RLManager instance;
+        private readonly DebugModReload debugReload = new DebugModReload();
+        private static System.Reflection.PropertyInfo saveStateLoadingProperty;
+        private static bool IsLoadingSaveState
+        {
+            get
+            {
+                if (saveStateLoadingProperty == null)
+                {
+                    var type = AccessTools.TypeByName("DebugMod.SaveStates.SaveState");
+                    if (type != null) saveStateLoadingProperty = AccessTools.Property(type, "loadingSavestate");
+                }
+                return saveStateLoadingProperty?.GetValue(null) != null;
+            }
+        }
 
         private float[] previousObservations;
         private Action previousAction;
         private bool hasPreviousStep = false;
         private bool pendingDoneTransition = false; // Set when episode ends, cleared after storing final transition
+        private HealthManager previousBoss; // The boss that previousObservations describes
+        private float terminalBossHp = -1f; // Captured at Hornet's death, before the savestate reload
         private int whoDied = -1; // 0: Hornet, 1: Boss (same use as above ^^^)
 
         private bool isProcessingStep = false;
@@ -53,6 +81,7 @@ namespace SilksongRL
 
         private void Awake()
         {
+            instance = this;
             StaticLogger = Logger;
             StaticLogger.LogInfo("SilksongRL Mod loaded.");
 
@@ -69,21 +98,32 @@ namespace SilksongRL
             configEvalMode = Config.Bind("Training", "EvalMode", false,
                 "If true, runs in evaluation mode (no training, just inference)");
             
-            stepInterval = configStepInterval.Value;
+            configTrainingSpeed = Config.Bind("Training", "Speed", 2f,
+                "Target simulation speed while training (1-8). Physics timestep is preserved; actual speed depends on hardware.");
+            stepInterval = Mathf.Max(Time.fixedDeltaTime, configStepInterval.Value);
             isInEval = configEvalMode.Value;
             
             var harmony = new Harmony("silksongrl");
+            try { WorkerIsolation.Install(harmony); }
+            catch (Exception e)
+            {
+                StaticLogger.LogError($"[RL] Worker initialization failed: {e}");
+                Application.Quit();
+                enabled = false;
+                return;
+            }
             harmony.PatchAll();
             
             SocketConfig socketConfig = new SocketConfig
             {
                 Host = configHost.Value,
-                Port = configPort.Value,
+                Port = int.TryParse(Environment.GetEnvironmentVariable("SILKSONGRL_PORT"), out int port) ? port : configPort.Value,
                 Timeout = 10f,
                 MaxReconnectAttempts = 5,
                 ReconnectDelay = 1f
             };
             client = new SocketClient(socketConfig);
+            StartCoroutine(DecisionLoop());
             StaticLogger.LogInfo($"[RL] Connecting to {configHost.Value}:{configPort.Value}");
         }
 
@@ -101,21 +141,11 @@ namespace SilksongRL
                 return;
             }
 
-            // Initialize screen capture updater for hybrid encounters
-            // This isn't done in Awake because main camera isn't available yet
-            if (currentEncounter.GetObservationType() == ObservationType.Hybrid)
-            {
-                var screenCapture = currentEncounter.GetScreenCapture();
-                if (screenCapture != null)
-                {
-                    var updater = gameObject.AddComponent<ScreenCaptureUpdater>();
-                    updater.Initialize(screenCapture);
-                    StaticLogger.LogInfo("[RL] Screen capture updater initialized for hybrid observation");
-                }
-            }
-            
+            // Visuals are captured once at the decision boundary, after rendering,
+            // together with the vector state. No previous-frame cache updater.
+
             episodeManager = new TrainingEpisodeManager(currentEncounter);
-            episodeManager.OnSimulateKeyPress = SimulateKeyPress;
+            episodeManager.OnRequestReset = debugReload.RequestReload;
             episodeManager.OnResetComplete = ResetRL;
 
             StaticLogger.LogInfo($"[RL] Initialized with encounter: {currentEncounter.GetEncounterName()}");
@@ -145,12 +175,17 @@ namespace SilksongRL
 
         private void OnDestroy()
         {
+            trainingClock.Stop();
+            debugReload.RestoreDeathReload();
             client?.Disconnect();
+            currentEncounter?.GetScreenCapture()?.Dispose();
             StaticLogger.LogInfo("[RL] Client disconnected");
         }
 
         private async Task InitializeClientAsync()
         {
+            connecting = true;
+            clientInitialized = false;
             try
             {
                 // Connect first (no-op for HTTP, establishes connection for sockets)
@@ -173,10 +208,11 @@ namespace SilksongRL
                 if (obsType == ObservationType.Hybrid)
                     StaticLogger.LogInfo($"[RL]   Visual size: {visualWidth}x{visualHeight}");
                 
-                var response = await client.InitializeAsync(bossName, obsSize, actionSpaceShape, obsType, vectorObsSize, visualWidth, visualHeight);
+                var response = await client.InitializeAsync(bossName, obsSize, actionSpaceShape, obsType, vectorObsSize, visualWidth, visualHeight, currentEncounter.RewardConfig, isInEval, stepInterval);
                 
                 if (response != null && response.initialized)
                 {
+                    clientInitialized = true;
                     StaticLogger.LogInfo($"[RL] Client initialized successfully. Checkpoint loaded: {response.checkpoint_loaded}");
                 }
                 else
@@ -188,16 +224,65 @@ namespace SilksongRL
             {
                 StaticLogger.LogError($"[RL] Error initializing client: {e.Message}");
             }
+            finally { connecting = false; }
+        }
+
+        // Keeps the fight frozen while the trainer is unreachable. The trainer drops
+        // the interrupted fight's earlier steps, so play resumes as a new trajectory.
+        private async Task<bool> ReconnectAsync(int generation, string reason)
+        {
+            StaticLogger.LogWarning($"[RL] Trainer connection lost ({reason}); reconnecting. Press P to stop.");
+            hasPreviousStep = false;
+            previousObservations = null;
+            previousAction = null;
+            currentAction = new Action();
+            float deadline = Time.realtimeSinceStartup + RECONNECT_TIMEOUT_SECONDS;
+            while (generation == controlGeneration && Time.realtimeSinceStartup < deadline)
+            {
+                client.Disconnect();
+                await InitializeClientAsync();
+                if (generation != controlGeneration)
+                {
+                    // P was pressed while connecting: do not hold a worker slot.
+                    clientInitialized = false;
+                    client.Disconnect();
+                    return false;
+                }
+                if (clientInitialized)
+                {
+                    lastStepTime = Time.fixedTime;
+                    StaticLogger.LogInfo("[RL] Reconnected; training resumed");
+                    return true;
+                }
+                await Task.Delay(2000);
+            }
+            return false;
+        }
+
+        private async Task ConnectAndStartAsync()
+        {
+            StaticLogger.LogInfo("[RL] Connecting to the trainer...");
+            client.Disconnect();
+            await InitializeClientAsync();
+            if (clientInitialized) StartTraining();
+            else StaticLogger.LogWarning("[RL] Trainer unavailable. Check that it is running, then press P again.");
         }
 
         private void Update()
         {
+            trainingClock.MaintainPause();
+            if (!autoStartAttempted && clientInitialized && Hero != null && Boss != null &&
+                Hero.playerData.health > 0 && Boss.hp > 0 && !IsLoadingSaveState &&
+                Environment.GetEnvironmentVariable("SILKSONGRL_AUTO_START") == "1" && debugReload.HasQuickState())
+            {
+                autoStartAttempted = true;
+                StartTraining();
+            }
             // Toggle control when pressing P
             if (Input.GetKeyDown(KeyCode.P))
             {
-                isAgentControlEnabled = !isAgentControlEnabled;
-                
-                StaticLogger.LogInfo($"[RL] Agent control {(isAgentControlEnabled ? "enabled" : "disabled")}. Hero: {(Hero != null ? "Found" : "Not found")}, Boss: {(Boss != null ? "Found" : "Not found")}");
+                if (isAgentControlEnabled) StopTraining("Stopped with P. Press P again to resume.");
+                else StartTraining();
             }
             
             // Log resolution diagnostics when pressing L
@@ -236,7 +321,71 @@ namespace SilksongRL
             GUI.Label(rect, pingText, pingStyle);
         }
 
-        private void FixedUpdate()
+        private void LateUpdate()
+        {
+            trainingClock.MaintainPause();
+            // Vector workers must keep stepping even when their window is
+            // occluded/minimized and Unity does not present a rendered frame.
+            if (currentEncounter != null && currentEncounter.GetObservationType() == ObservationType.Vector)
+                TickRL();
+        }
+
+        private void StartTraining()
+        {
+            if (currentEncounter == null) return;
+            // A step or reconnect from before the last stop may still be unwinding.
+            if (connecting || isProcessingStep)
+            {
+                StaticLogger.LogWarning("[RL] Still connecting to the trainer; try again in a moment.");
+                return;
+            }
+            if (!clientInitialized || !client.IsConnected)
+            {
+                _ = ConnectAndStartAsync();
+                return;
+            }
+            if (!isInEval && !debugReload.EnableInstantDeathReload())
+            {
+                StaticLogger.LogWarning("[RL] Save a quickslot before starting training.");
+                return;
+            }
+            float speed = configTrainingSpeed.Value;
+            if (float.TryParse(Environment.GetEnvironmentVariable("SILKSONGRL_SPEED"),
+                NumberStyles.Float, CultureInfo.InvariantCulture, out float requested)) speed = requested;
+            if (float.IsNaN(speed) || float.IsInfinity(speed)) speed = 1f;
+            controlGeneration++;
+            isAgentControlEnabled = true;
+            trainingClock.Start(isInEval ? 1f : speed);
+            lastStepTime = Time.fixedTime;
+            StaticLogger.LogInfo($"[RL] Agent enabled; target speed {(isInEval ? 1f : speed):F1}x, decision interval {stepInterval:F3}s");
+        }
+
+        private void StopTraining(string reason)
+        {
+            controlGeneration++;
+            isAgentControlEnabled = false;
+            clientInitialized = false;
+            currentAction = new Action();
+            hasPreviousStep = false;
+            previousObservations = null;
+            previousAction = null;
+            trainingClock.Stop();
+            debugReload.RestoreDeathReload();
+            client.Disconnect();
+            StaticLogger.LogWarning($"[RL] {reason}");
+        }
+
+        private IEnumerator DecisionLoop()
+        {
+            while (true)
+            {
+                yield return new WaitForEndOfFrame();
+                if (currentEncounter != null && currentEncounter.GetObservationType() == ObservationType.Hybrid)
+                    TickRL();
+            }
+        }
+
+        private void TickRL()
         {
 
             if (!isAgentControlEnabled)
@@ -244,6 +393,8 @@ namespace SilksongRL
                 currentAction = new Action();
                 return;
             }
+
+            if (isProcessingStep || episodeManager == null) return;
 
             // Ensure currentAction is never null
             if (currentAction == null)
@@ -253,30 +404,44 @@ namespace SilksongRL
 
             // Update episode state (death detection, etc.)
             var previousState = episodeManager.CurrentState;
-            episodeManager.UpdateEpisodeState(Hero, Boss);
+            if (Time.fixedTime != lastEpisodeFixedTime)
+            {
+                episodeManager.UpdateEpisodeState(Hero, Boss, IsLoadingSaveState);
+                lastEpisodeFixedTime = Time.fixedTime;
+            }
             
             // If we just transitioned to a death state, mark that we need to store a done transition
             if (previousState == TrainingEpisodeManager.EpisodeState.Training && 
                 (episodeManager.CurrentState == TrainingEpisodeManager.EpisodeState.HeroDead || 
                  episodeManager.CurrentState == TrainingEpisodeManager.EpisodeState.BossDead ||
-                 episodeManager.CurrentState == TrainingEpisodeManager.EpisodeState.HeroStuck))
+                 episodeManager.CurrentState == TrainingEpisodeManager.EpisodeState.HeroStuck ||
+                 episodeManager.CurrentState == TrainingEpisodeManager.EpisodeState.Interrupted))
             {
                 pendingDoneTransition = true;
                 // HeroDead or HeroStuck = hero died (0), BossDead = boss died (1)
-                whoDied = (episodeManager.CurrentState == TrainingEpisodeManager.EpisodeState.BossDead) ? 1 : 0;
+                whoDied = episodeManager.CurrentState == TrainingEpisodeManager.EpisodeState.BossDead ? 1 :
+                    episodeManager.CurrentState == TrainingEpisodeManager.EpisodeState.Interrupted ? 2 : 0;
                 StaticLogger.LogInfo($"[RL] Episode ended - will store final transition with done=true");
             }
 
+            // Store terminal evidence before F5 can replace the combatants.
+            if (pendingDoneTransition)
+            {
+                if (!isInEval && hasPreviousStep) { _ = StepRLAsync(); return; }
+                pendingDoneTransition = false;
+                whoDied = -1;
+            }
+
             // Handle reset sequence if needed
-            if (episodeManager.HandleResetSequence(Hero, Boss))
+            if (episodeManager.HandleResetSequence(Hero, Boss, IsLoadingSaveState))
             {
                 return; // Skip normal step processing during reset
             }
+            if (!episodeManager.HasLiveEncounter) return;
 
             // Step on a **frame independent** fixed time interval 
-            if (Time.fixedTime - lastStepTime >= stepInterval)
+            if (!hasPreviousStep || Time.fixedTime - lastStepTime + 0.0001f >= stepInterval)
             {
-                lastStepTime = Time.fixedTime;
                 _ = StepRLAsync();
             }
         }
@@ -284,86 +449,163 @@ namespace SilksongRL
         private async Task StepRLAsync()
         {
             if (isProcessingStep) return;
-
             isProcessingStep = true;
-
+            int generation = controlGeneration;
+            trainingClock.Pause();
             try
             {
-                if (Hero == null)
+                if (!pendingDoneTransition && (Hero == null || Boss == null)) return;
+                // DecisionLoop runs after rendering, so image and vector describe
+                // the same boundary. Pausing prevents server latency entering it.
+                if (Hero != null && Boss != null && !IsLoadingSaveState)
+                    currentEncounter.GetScreenCapture()?.UpdateCache();
+                float[] currentObservations;
+                if (pendingDoneTransition)
                 {
-                    StaticLogger.LogWarning("[RL] Hero is null - waiting for hero to spawn");
-                    return;
-                }
-                if (Boss == null)
-                {
-                    StaticLogger.LogWarning("[RL] Boss is null - waiting for boss to spawn");
-                    return;
-                }
-                
-                float[] currentObservations = currentEncounter.ExtractObservationArray(Hero, Boss);
-
-                // Store transition from previous step (training mode only)
-                if (!isInEval && hasPreviousStep && previousObservations != null)
-                {
-                    float reward = currentEncounter.CalculateReward(previousObservations, currentObservations, whoDied);
-                    bool done = pendingDoneTransition;
-
-                    // Run socket call off the main thread
-                    await Task.Run(async () =>
+                    // After a savestate reload, Hero and Boss belong to the next fight.
+                    currentObservations = Hero != null && Boss != null && Boss == previousBoss && !IsLoadingSaveState
+                        ? currentEncounter.ExtractObservationArray(Hero, Boss) : null;
+                    if (currentObservations == null) currentObservations = (float[])previousObservations.Clone();
+                    if (whoDied == 0)
                     {
-                        await client.StoreTransitionAsync(previousObservations, previousAction, reward, currentObservations, done).ConfigureAwait(false);
-                    }).ConfigureAwait(false);
-                    
-                    // If this was a terminal transition, clear previous step data and don't get new action
-                    if (done)
+                        currentObservations[4] = 0;
+                        if (terminalBossHp >= 0f)
+                            currentObservations[9] = Mathf.Clamp01(terminalBossHp / currentEncounter.GetMaxHP());
+                    }
+                    if (whoDied == 1) currentObservations[9] = 0;
+                }
+                else currentObservations = currentEncounter.ExtractObservationArray(Hero, Boss);
+                if (currentObservations == null) throw new InvalidOperationException("Observation capture failed");
+
+                bool done = pendingDoneTransition;
+                TransitionRequest transition = null;
+                if (!isInEval && hasPreviousStep)
+                {
+                    transition = new TransitionRequest {
+                        reward = currentEncounter.CalculateReward(previousObservations, currentObservations, whoDied),
+                        done = done, reward_components = currentEncounter.LastRewardComponents,
+                        outcome = whoDied, outcome_reason = done ? episodeManager.OutcomeReason : "none"
+                    };
+                }
+                Action action = null;
+                if (client.SupportsCombinedSteps)
+                {
+                    // Await on Unity's synchronization context: apply actions and
+                    // resume the clock on the main thread, including error paths.
+                    var response = await client.StepAsync(currentObservations, transition,
+                        hasPreviousStep ? Mathf.Max(0f, Time.fixedTime - lastStepTime) : 0f);
+                    if (!done)
                     {
-                        StaticLogger.LogInfo($"[RL] Stored final transition with done=true");
-                        previousObservations = null;
-                        previousAction = null;
-                        hasPreviousStep = false;
-                        pendingDoneTransition = false;
-                        whoDied = -1;
-                        return; // Don't get new action, we're in reset
+                        if (response.action == null || response.action.Length != ActionManager.GetActionSpaceShape(CurrentActionSpaceType).Length)
+                            throw new InvalidOperationException("Trainer returned an invalid action");
+                        action = ActionManager.ArrayToAction(response, CurrentActionSpaceType);
                     }
                 }
-
-                // Get action from the RL agent
-                Action action = await Task.Run(async () =>
+                else
                 {
-                    return await client.GetActionAsync(currentObservations).ConfigureAwait(false);
-                }).ConfigureAwait(false);
-
-                if (action != null)
-                {
-                    currentAction = action;
-
-                    // Only track previous state during training (needed for storing transitions)
-                    if (!isInEval)
-                    {
-                        previousObservations = currentObservations;
-                        previousAction = action;
-                        hasPreviousStep = true;
-                    }
+                    // Keep old trainers usable, with the same pause protection.
+                    if (transition != null && !await client.StoreTransitionAsync(previousObservations,
+                        previousAction, transition.reward, currentObservations, done,
+                        transition.reward_components, whoDied, transition.outcome_reason))
+                        throw new InvalidOperationException("Trainer did not acknowledge transition");
+                    if (!done) action = await client.GetActionAsync(currentObservations);
                 }
+                if (generation != controlGeneration || !isAgentControlEnabled) return;
+                if (done)
+                {
+                    previousObservations = null;
+                    previousAction = null;
+                    hasPreviousStep = pendingDoneTransition = false;
+                    whoDied = -1;
+                    currentAction = new Action();
+                    return;
+                }
+                if (action == null) throw new InvalidOperationException("Trainer returned no action");
+                currentAction = action;
+                lastStepTime = Time.fixedTime;
+                // Evaluation also uses this flag to preserve decision frequency.
+                hasPreviousStep = true;
+                previousObservations = currentObservations;
+                previousBoss = Boss;
+                previousAction = action;
             }
             catch (Exception e)
             {
-                StaticLogger.LogError($"[RL] Error in StepRL: {e.Message}");
+                bool reconnected = generation == controlGeneration && !client.IsConnected
+                    && await ReconnectAsync(generation, e.Message);
+                if (!reconnected && generation == controlGeneration) StopTraining($"Training stopped: {e.Message}");
             }
             finally
             {
                 isProcessingStep = false;
+                if (generation == controlGeneration && isAgentControlEnabled) trainingClock.Resume();
             }
         }
 
-
         private void ResetRL()
         {
-            // Clear current action and processing flag
-            // Note: We DON'T clear previousObservations/previousAction/hasPreviousStep here
-            // because we need to store the final transition with done=true on the first step of the new episode
+            // Terminal data has already been acknowledged before reset starts.
             currentAction = new Action();
-            isProcessingStep = false;
+            previousBoss = null;
+            terminalBossHp = -1f;
+            hasPreviousStep = false;
+            previousObservations = null;
+            previousAction = null;
+            lastStepTime = Time.fixedTime;
+            trainingClock.Resume();
+        }
+
+        private static void CaptureTerminalBossHp()
+        {
+            if (instance != null && instance.terminalBossHp < 0f && Boss != null && !IsLoadingSaveState)
+                instance.terminalBossHp = Mathf.Max(0, Boss.hp);
+        }
+
+        [HarmonyPatch(typeof(PlayerData), nameof(PlayerData.TakeHealth))]
+        public static class PlayerData_TakeHealth_Patch
+        {
+            [HarmonyPriority(Priority.First)]
+            static void Prefix(PlayerData __instance, int amount, out bool __state)
+            {
+                __state = isAgentControlEnabled && !IsLoadingSaveState && __instance.health > 0 && amount >= __instance.health;
+                // DebugMod's prefix runs after this one and may start replacing the boss.
+                if (__state) CaptureTerminalBossHp();
+            }
+            static void Postfix(PlayerData __instance, bool __state)
+            {
+                // DebugMod can prevent lethal damage and start loading in its prefix.
+                if (!__state) return;
+                if (__instance.health <= 0 || IsLoadingSaveState)
+                    instance?.episodeManager?.ObserveHeroDeath();
+                else if (instance != null)
+                    instance.terminalBossHp = -1f; // The hit was absorbed; the fight goes on.
+            }
+        }
+
+        [HarmonyPatch(typeof(HeroController), "Die")]
+        public static class HeroController_Die_Patch
+        {
+            static void Prefix()
+            {
+                if (!isAgentControlEnabled) return;
+                CaptureTerminalBossHp();
+                instance?.episodeManager?.ObserveHeroDeath();
+            }
+        }
+
+        [HarmonyPatch]
+        public static class HealthManager_Die_Patch
+        {
+            static System.Collections.Generic.IEnumerable<System.Reflection.MethodBase> TargetMethods()
+            {
+                foreach (var method in AccessTools.GetDeclaredMethods(typeof(HealthManager)))
+                    if (method.Name == "Die") yield return method;
+            }
+            static void Prefix(HealthManager __instance)
+            {
+                if (isAgentControlEnabled && !IsLoadingSaveState && __instance == Boss && __instance.hp <= 0)
+                    instance?.episodeManager?.ObserveBossDeath();
+            }
         }
 
         // Static flag for F5 simulation

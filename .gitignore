@@ -1,10 +1,16 @@
-.vs/
+# Local setup and training data
+BepInEx-BepInExPack_Silksong-5.4.75304/
+.setup/
+.training/
+logs/
+models/
 
-[Bb]in/
-[Oo]bj/
-
-*.csproj.user
-
+# Python
 __pycache__/
 .venv/
-models/
+
+# Visual Studio / .NET
+.vs/
+[Bb]in/
+[Oo]bj/
+*.csproj.user

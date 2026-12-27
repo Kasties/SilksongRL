@@ -9,6 +9,7 @@ import asyncio
 import struct
 import json
 import time
+import training_tracking
 from enum import IntEnum
 from typing import Optional, Dict, Any, Tuple
 import numpy as np
@@ -73,6 +74,7 @@ class AsyncRLSocketServer:
         finally:
             writer.close()
             await writer.wait_closed()
+            await asyncio.to_thread(training_tracking.finish)
             print("[AsyncSocketServer] Client disconnected")
 
     async def receive_message(self, reader: asyncio.StreamReader) -> Optional[Tuple[MessageType, Dict]]:
@@ -136,7 +138,9 @@ class AsyncRLSocketServer:
             observation_type=observation_type,
             vector_obs_size=vector_obs_size,
             visual_w=visual_width,
-            visual_h=visual_height
+            visual_h=visual_height,
+            reward_parameters=payload.get("reward_parameters"),
+            outcome_version=payload.get("outcome_version", 0)
         )
 
         response = {
@@ -160,5 +164,7 @@ class AsyncRLSocketServer:
         next_state = payload['next_state']
         done = payload['done']
 
-        rl_store_transition(state, action, reward, next_state, done)
+        rl_store_transition(state, action, reward, next_state, done,
+                            payload.get("reward_components"), payload.get("outcome"),
+                            payload.get("outcome_reason", "unknown"))
         await self.send_message(writer, MessageType.TRANSITION_ACK, {'success': True})

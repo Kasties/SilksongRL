@@ -112,6 +112,28 @@ The Unity mod communicates with the Python socket server:
 
 Please consult [HOW_TO_TRAIN.md](/HOW_TO_TRAIN.md)
 
+## Faster and parallel training
+
+The launcher now supports a shared PPO collector and a combined observation/action
+protocol. Run `Start-SilksongRL.ps1 -Instances 1 -Speed 2 -AutoStart` for one game
+at up to 2x simulated time, or use `-Instances 2` after preparing two independent
+game profiles. The trainer batches inference, keeps separate trajectories, pauses
+the simulation while waiting for Python, and reports transitions/second in the
+server log and TensorBoard. Start with one worker and speed 1.5, then increase speed only
+after confirming that the fight and savestate reload are stable.
+
+Each worker receives its own Unity/DebugMod data directory from the launcher so
+parallel games do not share savestates.
+
+If a game disconnects, only its unfinished fight is dropped. The other games keep
+playing until their share of the current rollout is full, then wait for it. A game
+that loses the trainer freezes and retries for two minutes. If a game crashed, run the launcher
+again with the same `-Instances` to restart just that one. Pressing P pauses one
+game's agent; press P again to resume.
+
+Training metrics are kept locally and viewed with TensorBoard; see
+[python-client/README.md](python-client/README.md).
+
 
 ## Future plans
 

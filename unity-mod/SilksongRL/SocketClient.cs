@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Text;
 using System.IO;
+using Newtonsoft.Json;
 
 namespace SilksongRL
 {
@@ -28,6 +29,17 @@ namespace SilksongRL
     public class ActionResponse
     {
         public int[] action;
+        public bool stored;
+        public int sequence;
+    }
+
+    [Serializable]
+    public class StepRequest
+    {
+        public int sequence;
+        public float[] state;
+        public TransitionRequest transition;
+        public float game_seconds;
     }
 
     [Serializable]
@@ -38,23 +50,33 @@ namespace SilksongRL
         public float reward;
         public float[] next_state;
         public bool done;
+        public RewardComponents reward_components;
+        public int outcome;
+        public string outcome_reason;
     }
 
     [Serializable]
     public class InitRequest
     {
+        public int protocol_version = 3;
+        public int worker_id;
+        public bool eval_mode;
+        public float step_interval;
         public string boss_name;
+        public int outcome_version = 2;
         public int observation_size;
         public int[] action_space_shape;
         public string observation_type;  // "vector" or "hybrid"
         public int vector_obs_size;      // Size of vector portion (for hybrid, this is before visual data)
         public int visual_width;         // Width of visual observation (0 if vector-only)
+        public RewardParameters reward_parameters;
         public int visual_height;        // Height of visual observation (0 if vector-only)
     }
 
     [Serializable]
     public class InitResponse
     {
+        public int protocol_version;
         public bool initialized;
         public string boss_name;
         public int observation_size;
@@ -67,9 +89,11 @@ namespace SilksongRL
         Initialize = 0,
         GetAction = 1,
         StoreTransition = 2,
+        Step = 3,
         InitResponse = 10,
         ActionResponse = 11,
         TransitionAck = 12,
+        Wait = 13,
         Error = 255
     }
 
@@ -85,6 +109,8 @@ namespace SilksongRL
         private readonly SemaphoreSlim socketLock = new SemaphoreSlim(1, 1);
         
         public float lastPingMs = 0f;
+        private int sequence;
+        public bool SupportsCombinedSteps { get; private set; }
 
         public bool IsConnected => isConnected && client?.Connected == true;
 
@@ -157,7 +183,7 @@ namespace SilksongRL
             }
         }
 
-        public async Task<InitResponse> InitializeAsync(string bossName, int observationSize, int[] actionSpaceShape, ObservationType observationType, int vectorObsSize, int visualWidth = 0, int visualHeight = 0)
+        public async Task<InitResponse> InitializeAsync(string bossName, int observationSize, int[] actionSpaceShape, ObservationType observationType, int vectorObsSize, int visualWidth = 0, int visualHeight = 0, RewardParameters rewardParameters = null, bool evalMode = false, float stepInterval = 0.1f)
         {
             await socketLock.WaitAsync().ConfigureAwait(false);
             try
@@ -166,16 +192,20 @@ namespace SilksongRL
 
                 InitRequest request = new InitRequest
                 {
+                    worker_id = int.TryParse(Environment.GetEnvironmentVariable("SILKSONGRL_WORKER_ID"), out int workerId) ? workerId : 0,
+                    eval_mode = evalMode,
+                    step_interval = stepInterval,
                     boss_name = bossName,
                     observation_size = observationSize,
                     action_space_shape = actionSpaceShape,
                     observation_type = observationType == ObservationType.Hybrid ? "hybrid" : "vector",
                     vector_obs_size = vectorObsSize,
                     visual_width = visualWidth,
+                    reward_parameters = rewardParameters,
                     visual_height = visualHeight
                 };
 
-                string json = JsonUtility.ToJson(request);
+                string json = JsonConvert.SerializeObject(request);
                 await SendMessageAsync(MessageType.Initialize, json).ConfigureAwait(false);
 
                 var (msgType, responseJson) = await ReceiveMessageAsync().ConfigureAwait(false);
@@ -183,6 +213,8 @@ namespace SilksongRL
                 if (msgType == MessageType.InitResponse)
                 {
                     InitResponse response = JsonUtility.FromJson<InitResponse>(responseJson);
+                    SupportsCombinedSteps = response.protocol_version == 3;
+                    sequence = 0;
                     RLManager.StaticLogger?.LogInfo($"[SocketClient] Initialized for boss '{response.boss_name}' with observation size {response.observation_size}");
                     return response;
                 }
@@ -215,7 +247,7 @@ namespace SilksongRL
                 if (!await EnsureConnectedAsync().ConfigureAwait(false)) return null;
 
                 StateRequest request = new StateRequest { state = observations };
-                string json = JsonUtility.ToJson(request);
+                string json = JsonConvert.SerializeObject(request);
 
                 var stopwatch = System.Diagnostics.Stopwatch.StartNew();
                 
@@ -224,7 +256,7 @@ namespace SilksongRL
                 var (msgType, responseJson) = await ReceiveMessageAsync().ConfigureAwait(false);
                 
                 stopwatch.Stop();
-                lastPingMs = (float)stopwatch.Elapsed.TotalMilliseconds * Time.timeScale;
+                lastPingMs = (float)stopwatch.Elapsed.TotalMilliseconds;
 
                 if (msgType == MessageType.ActionResponse)
                 {
@@ -257,7 +289,7 @@ namespace SilksongRL
             }
         }
 
-        public async Task<bool> StoreTransitionAsync(float[] observations, Action action, float reward, float[] nextObservations, bool done)
+        public async Task<bool> StoreTransitionAsync(float[] observations, Action action, float reward, float[] nextObservations, bool done, RewardComponents components = null, int outcome = -1, string outcomeReason = "unknown")
         {
             // Acquire lock to prevent concurrent socket operations
             await socketLock.WaitAsync().ConfigureAwait(false);
@@ -271,10 +303,13 @@ namespace SilksongRL
                     action = ActionManager.ActionToArray(action, RLManager.CurrentActionSpaceType),
                     reward = reward,
                     next_state = nextObservations,
-                    done = done
+                    done = done,
+                    reward_components = components,
+                    outcome = outcome,
+                    outcome_reason = outcomeReason
                 };
 
-                string json = JsonUtility.ToJson(request);
+                string json = JsonConvert.SerializeObject(request);
                 await SendMessageAsync(MessageType.StoreTransition, json).ConfigureAwait(false);
 
                 var (msgType, responseJson) = await ReceiveMessageAsync().ConfigureAwait(false);
@@ -309,6 +344,36 @@ namespace SilksongRL
             }
         }
 
+        public async Task<ActionResponse> StepAsync(float[] observations, TransitionRequest transition, float gameSeconds)
+        {
+            await socketLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                // Reconnecting mid-trajectory would lose the action/value association.
+                if (!IsConnected) throw new IOException("Training connection lost");
+                var request = new StepRequest { sequence = sequence, state = observations,
+                    transition = transition, game_seconds = gameSeconds };
+                var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+                string json = JsonConvert.SerializeObject(request,
+                    new JsonSerializerSettings { NullValueHandling = NullValueHandling.Ignore });
+                await SendMessageAsync(MessageType.Step, json).ConfigureAwait(false);
+                var (kind, payload) = await ReceiveMessageAsync().ConfigureAwait(false);
+                lastPingMs = (float)stopwatch.Elapsed.TotalMilliseconds;
+                if (kind != MessageType.ActionResponse) throw new IOException($"Trainer rejected step: {payload}");
+                var response = JsonConvert.DeserializeObject<ActionResponse>(payload);
+                if (response == null || response.sequence != sequence || !response.stored)
+                    throw new IOException("Trainer response did not match the outstanding step");
+                sequence++;
+                return response;
+            }
+            catch
+            {
+                HandleConnectionErrorInternal();
+                throw;
+            }
+            finally { socketLock.Release(); }
+        }
+
         // Message format:
         // [4 bytes: length (big-endian)] [1 byte: message type] [N bytes: JSON payload]
 
@@ -334,6 +399,10 @@ namespace SilksongRL
 
         private async Task<(MessageType, string)> ReceiveMessageAsync()
         {
+            // A rollout barrier can outlast one socket timeout while another
+            // instance loads its fight. Heartbeats keep that wait explicit.
+            while (true)
+            {
             byte[] lengthBytes = await ReadExactAsync(4).ConfigureAwait(false);
             if (BitConverter.IsLittleEndian)
             {
@@ -358,7 +427,8 @@ namespace SilksongRL
                 payload = Encoding.UTF8.GetString(payloadBytes);
             }
 
-            return (msgType, payload);
+                if (msgType != MessageType.Wait) return (msgType, payload);
+            }
         }
 
         // Helper to read exact number of bytes (TCP can deliver partial data)

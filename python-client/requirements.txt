@@ -3,3 +3,5 @@ gymnasium
 numpy
 torch
 matplotlib
+tensorboard>=2.16
+Pillow>=10

@@ -2,6 +2,48 @@ using UnityEngine;
 
 namespace SilksongRL
 {
+    [System.Serializable]
+    public class RewardParameters
+    {
+        public float death = -100f, victory = 1500f;
+        public float boss_damage = 20f, hero_damage = -15f;
+        public float approach = 0.02f, low_position = -0.05f, far_distance = -0.05f;
+        public float survival = 0.001f, distance_threshold = 15f, height_threshold;
+        public bool penalize_low_position;
+        public float hero_max_hp, boss_max_hp, min_x, max_x, min_y, max_y;
+    }
+
+    [System.Serializable]
+    public class RewardComponents
+    {
+        public float terminal, boss_damage, hero_damage, approach, low_position, far_distance, survival;
+        [Newtonsoft.Json.JsonIgnore]
+        public float Total => terminal + boss_damage + hero_damage + approach + low_position + far_distance + survival;
+
+        public static RewardComponents Calculate(float[] previous, float[] current, int whoDied,
+            int vectorSize, RewardParameters p)
+        {
+            var r = new RewardComponents();
+            if (whoDied == 2) return r; // Interrupted/reset, not a combat result.
+            if (previous == null || current == null || previous.Length < vectorSize || current.Length < vectorSize)
+                return r;
+            if (whoDied == 0) { r.terminal = p.death; return r; }
+            if (whoDied == 1) { r.terminal = p.victory; return r; }
+            float heroLoss = previous[4] * p.hero_max_hp - current[4] * p.hero_max_hp;
+            r.boss_damage = (previous[9] * p.boss_max_hp - current[9] * p.boss_max_hp) * p.boss_damage;
+            r.hero_damage = heroLoss * p.hero_damage;
+            var scale = new Vector2(p.max_x - p.min_x, p.max_y - p.min_y);
+            float before = Vector2.Scale(new Vector2(previous[0] - previous[5], previous[1] - previous[6]), scale).magnitude;
+            float after = Vector2.Scale(new Vector2(current[0] - current[5], current[1] - current[6]), scale).magnitude;
+            if (heroLoss == 0) r.approach = (before - after) * p.approach;
+            if (p.penalize_low_position && current[1] * scale.y + p.min_y < p.height_threshold)
+                r.low_position = p.low_position;
+            if (after > p.distance_threshold) r.far_distance = p.far_distance;
+            r.survival = p.survival;
+            return r;
+        }
+    }
+
     /// <summary>
     /// Observation types for different encounters.
     /// Tells Python how to process the observation array.
@@ -76,6 +118,8 @@ namespace SilksongRL
         /// Each encounter can define its own reward function.
         /// </summary>
         float CalculateReward(float[] previousObservations, float[] currentObservations, int whoDied);
+        RewardParameters RewardConfig { get; }
+        RewardComponents LastRewardComponents { get; }
 
         /// <summary>
         /// Checks if the hero is stuck.

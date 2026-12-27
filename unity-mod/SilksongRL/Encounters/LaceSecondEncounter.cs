@@ -162,69 +162,18 @@ namespace SilksongRL
             return (vectorObsSize, VISUAL_WIDTH, VISUAL_HEIGHT);
         }
 
+        public RewardParameters RewardConfig { get; } = new RewardParameters
+        {
+            hero_max_hp = MAX_HERO_HP, boss_max_hp = MAX_BOSS_HP,
+            min_x = MIN_POS_X, max_x = MAX_POS_X, min_y = MIN_POS_Y, max_y = MAX_POS_Y,
+            penalize_low_position = true, height_threshold = 100f
+        };
+        public RewardComponents LastRewardComponents { get; private set; } = new RewardComponents();
+
         public float CalculateReward(float[] previousObs, float[] currentObs, int whoDied)
         {
-            if (previousObs == null || currentObs == null ||
-                previousObs.Length < vectorObsSize || currentObs.Length < vectorObsSize)
-            {
-                return 0f;
-            }
-
-            // Terminal rewards
-            if (whoDied == 0)
-                return -100f;
-            if (whoDied == 1)
-                return 500f;
-
-            float reward = 0f;
-
-            // HP indices: 4 = heroHP, 9 = bossHP
-            float prevHeroHP = previousObs[4] * MAX_HERO_HP;
-            float currHeroHP = currentObs[4] * MAX_HERO_HP;
-            float prevBossHP = previousObs[9] * MAX_BOSS_HP;
-            float currBossHP = currentObs[9] * MAX_BOSS_HP;
-
-            float bossHPLoss = prevBossHP - currBossHP;
-            float heroHPLoss = prevHeroHP - currHeroHP;
-
-            reward += bossHPLoss * 2.0f;
-            reward -= heroHPLoss * 15.0f;
-
-            // Position-based shaping
-            float prevHeroX = previousObs[0] * (MAX_POS_X - MIN_POS_X) + MIN_POS_X;
-            float prevHeroY = previousObs[1] * (MAX_POS_Y - MIN_POS_Y) + MIN_POS_Y;
-            float prevBossX = previousObs[5] * (MAX_POS_X - MIN_POS_X) + MIN_POS_X;
-            float prevBossY = previousObs[6] * (MAX_POS_Y - MIN_POS_Y) + MIN_POS_Y;
-
-            float currHeroX = currentObs[0] * (MAX_POS_X - MIN_POS_X) + MIN_POS_X;
-            float currHeroY = currentObs[1] * (MAX_POS_Y - MIN_POS_Y) + MIN_POS_Y;
-            float currBossX = currentObs[5] * (MAX_POS_X - MIN_POS_X) + MIN_POS_X;
-            float currBossY = currentObs[6] * (MAX_POS_Y - MIN_POS_Y) + MIN_POS_Y;
-
-            float prevDistance = Vector2.Distance(new Vector2(prevHeroX, prevHeroY), new Vector2(prevBossX, prevBossY));
-            float currDistance = Vector2.Distance(new Vector2(currHeroX, currHeroY), new Vector2(currBossX, currBossY));
-
-            if (heroHPLoss == 0)
-            {
-                float distanceChange = prevDistance - currDistance;
-                reward += distanceChange * 0.02f;
-            }
-
-            // Discourage going below 5 (ends up in lava)
-            if (currHeroY < 100f)
-            {
-                reward -= 0.05f;
-            }
-
-            // Discourage running away too far from the boss
-            if (currDistance > 15f)
-            {
-                reward -= 0.05f;
-            }
-
-            reward += 0.01f;  // Survival reward
-
-            return reward;
+            LastRewardComponents = RewardComponents.Calculate(previousObs, currentObs, whoDied, vectorObsSize, RewardConfig);
+            return LastRewardComponents.Total;
         }
 
         // If hornet has not taken damage for a certain number of steps
