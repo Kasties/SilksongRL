@@ -3,7 +3,11 @@ param(
     [ValidateRange(1, 8)][int]$Instances = 2,
     [ValidateRange(1.0, 8.0)][double]$Speed = 2.0,
     [string]$SaveDataSource = (Join-Path $env:USERPROFILE 'AppData\LocalLow\Team Cherry\Hollow Knight Silksong'),
+    # Goes from the main menu into the fight and starts the agent.
     [switch]$AutoStart,
+    # Override the [AutoStart] settings in silksongrl.cfg.
+    [ValidateRange(0, 4)][int]$SaveSlot,
+    [ValidateRange(-1, 999)][int]$Savestate,
     [switch]$PrepareOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -257,6 +261,8 @@ if ($workerFolders) {
         $startInfo.EnvironmentVariables['SILKSONGRL_PORT'] = [string]$config.port
         $startInfo.EnvironmentVariables['SILKSONGRL_SPEED'] = $Speed.ToString([Globalization.CultureInfo]::InvariantCulture)
         $startInfo.EnvironmentVariables['SILKSONGRL_AUTO_START'] = $(if ($AutoStart) { '1' } else { '0' })
+        if ($PSBoundParameters.ContainsKey('SaveSlot')) { $startInfo.EnvironmentVariables['SILKSONGRL_SAVE_SLOT'] = [string]$SaveSlot }
+        if ($PSBoundParameters.ContainsKey('Savestate')) { $startInfo.EnvironmentVariables['SILKSONGRL_SAVESTATE'] = [string]$Savestate }
         $startInfo.EnvironmentVariables['SteamAppId'] = '1030300'
         $startInfo.EnvironmentVariables['SteamGameId'] = '1030300'
         $gameProcess = [Diagnostics.Process]::Start($startInfo)
@@ -265,6 +271,7 @@ if ($workerFolders) {
 }
 
 Write-Host "Shared trainer: port $($config.port), $Instances worker(s), target speed $($Speed)x. Logs: $clientDir\logs" -ForegroundColor Green
-Write-Host 'In each window, load the boss fight and save a quickslot, then press P (or use -AutoStart).'
+if ($AutoStart) { Write-Host 'Each new game opens its save, loads the boss savestate and starts the agent by itself.' }
+else { Write-Host 'In each window, load the boss fight and save a quickslot, then press P (or use -AutoStart).' }
 Write-Host 'P pauses that game''s agent; press P again to resume. If a game closes, run this launcher again to restart just that one.'
 Write-Host "TensorBoard: & '$clientDir\.venv\Scripts\tensorboard.exe' --logdir '$clientDir\logs\training'  then open http://localhost:6006"

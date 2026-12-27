@@ -40,6 +40,8 @@ namespace SilksongRL
             return BOSS_NAME;
         }
 
+        public string ArenaScene => null;
+
         public ActionSpaceType GetActionSpaceType()
         {
             return ActionSpaceType.Extended;

@@ -11,7 +11,7 @@ using UnityEngine.SceneManagement;
 
 namespace SilksongRL
 {
-    [BepInPlugin("silksongrl", "SilksongRL", "1.1.1")]
+    [BepInPlugin("silksongrl", "SilksongRL", "1.1.2")]
     [BepInDependency("io.github.hk-speedrunning.debugmod", BepInDependency.DependencyFlags.SoftDependency)]
     public class RLManager : BaseUnityPlugin
     {
@@ -29,6 +29,9 @@ namespace SilksongRL
         private int controlGeneration;
         private float lastEpisodeFixedTime = -1f;
         private bool autoStartAttempted;
+        private AutoLoader autoLoader;
+        private ConfigEntry<int> configSaveSlot;
+        private ConfigEntry<int> configSavestate;
 
         public static bool isAgentControlEnabled = false;
         private bool isInEval;
@@ -100,6 +103,10 @@ namespace SilksongRL
             
             configTrainingSpeed = Config.Bind("Training", "Speed", 2f,
                 "Target simulation speed while training (1-8). Physics timestep is preserved; actual speed depends on hardware.");
+            configSaveSlot = Config.Bind("AutoStart", "SaveSlot", 0,
+                "Save slot (1-4) to continue from the main menu when auto-starting; 0 uses the last played slot");
+            configSavestate = Config.Bind("AutoStart", "Savestate", -1,
+                "DebugMod savestate to load when auto-starting (page * 10 + slot); -1 picks the last one in the boss arena");
             stepInterval = Mathf.Max(Time.fixedDeltaTime, configStepInterval.Value);
             isInEval = configEvalMode.Value;
             
@@ -148,6 +155,11 @@ namespace SilksongRL
             episodeManager.OnRequestReset = debugReload.RequestReload;
             episodeManager.OnResetComplete = ResetRL;
 
+            if (AutoStartRequested)
+                autoLoader = new AutoLoader(debugReload, currentEncounter.ArenaScene,
+                    EnvironmentInt("SILKSONGRL_SAVE_SLOT", configSaveSlot.Value),
+                    EnvironmentInt("SILKSONGRL_SAVESTATE", configSavestate.Value));
+
             StaticLogger.LogInfo($"[RL] Initialized with encounter: {currentEncounter.GetEncounterName()}");
             StaticLogger.LogInfo($"[RL] Observation size: {currentEncounter.GetObservationSize()}");
             StaticLogger.LogInfo($"[RL] Action space: {CurrentActionSpaceType} ({ActionManager.GetActionSpaceShape(CurrentActionSpaceType).Length} actions)");
@@ -156,6 +168,13 @@ namespace SilksongRL
             _ = InitializeClientAsync();
 
             SceneManager.sceneLoaded -= OnSceneLoaded;
+        }
+
+        private static bool AutoStartRequested => Environment.GetEnvironmentVariable("SILKSONGRL_AUTO_START") == "1";
+
+        private static int EnvironmentInt(string name, int fallback)
+        {
+            return int.TryParse(Environment.GetEnvironmentVariable(name), out int value) ? value : fallback;
         }
 
         private IBossEncounter CreateEncounter(string bossName)
@@ -271,9 +290,10 @@ namespace SilksongRL
         private void Update()
         {
             trainingClock.MaintainPause();
+            if (clientInitialized && !autoStartAttempted) autoLoader?.Tick(Hero, Boss);
             if (!autoStartAttempted && clientInitialized && Hero != null && Boss != null &&
                 Hero.playerData.health > 0 && Boss.hp > 0 && !IsLoadingSaveState &&
-                Environment.GetEnvironmentVariable("SILKSONGRL_AUTO_START") == "1" && debugReload.HasQuickState())
+                AutoStartRequested && debugReload.HasQuickState())
             {
                 autoStartAttempted = true;
                 StartTraining();

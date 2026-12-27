@@ -45,6 +45,8 @@ namespace SilksongRL
             return BOSS_NAME;
         }
 
+        public string ArenaScene => "Bone_East_12";
+
         public ActionSpaceType GetActionSpaceType()
         {
             return ActionSpaceType.Basic;

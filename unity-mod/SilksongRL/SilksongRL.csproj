@@ -133,6 +133,7 @@
     <Compile Include="SocketClient.cs" />
     <Compile Include="TrainingEpisodeManager.cs" />
     <Compile Include="DebugModReload.cs" />
+    <Compile Include="AutoLoader.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />

@@ -70,6 +70,12 @@ namespace SilksongRL
         string GetEncounterName();
 
         /// <summary>
+        /// The scene the fight takes place in, used to find its savestate when auto-starting.
+        /// Null if unknown: the Savestate setting must then name the slot.
+        /// </summary>
+        string ArenaScene { get; }
+
+        /// <summary>
         /// Gets the action space type for this encounter.
         /// Some bosses might require more actions to be beatable.
         /// </summary>

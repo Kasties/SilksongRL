@@ -122,6 +122,12 @@ the simulation while waiting for Python, and reports transitions/second in the
 server log and TensorBoard. Start with one worker and speed 1.5, then increase speed only
 after confirming that the fight and savestate reload are stable.
 
+`-AutoStart` goes from the main menu straight into the fight: it continues the last
+played save slot, loads the last DebugMod savestate saved in the boss arena, and
+starts the agent. Choose others with `-SaveSlot` (1-4) and `-Savestate`
+(page * 10 + slot), or under `[AutoStart]` in `silksongrl.cfg`. Only Lace 1's arena is
+known so far; other bosses need the savestate to be given.
+
 Each worker receives its own Unity/DebugMod data directory from the launcher so
 parallel games do not share savestates.
 
