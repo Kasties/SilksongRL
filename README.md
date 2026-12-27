@@ -154,6 +154,21 @@ the simulation while waiting for Python, and reports transitions/second in the
 server log and TensorBoard. Start with one worker and speed 1.5, then increase speed only
 after confirming that the fight and savestate reload are stable.
 
+**Using a graphics card.** The bosses played from the screen (Lace 2, Karmelita, Savage Beastfly) learn
+much faster on one. Lace 1's network is small and always stays on the processor. With an NVIDIA card,
+install a CUDA build of PyTorch in `.venv`. For an AMD RX 6000 card on Windows, make a second environment,
+which the launcher then uses for those bosses, falling back to the processor if the card does not work:
+
+```powershell
+cd python-client
+uv venv --python .venv\Scripts\python.exe .venv-gpu
+uv pip install --python .venv-gpu\Scripts\python.exe --index https://repo.amd.com/rocm/whl/gfx103X-all/ "torch==2.11.0+rocm7.13.0"
+uv pip install --python .venv-gpu\Scripts\python.exe -r requirements.txt
+```
+
+This was tried on an RX 6900 XT; AMD does not list these cards as officially supported. The server log
+says what the network runs on. Delete `.venv-gpu` to go back.
+
 `-AutoStart` goes from the main menu straight into the fight, without opening a save file.
 `-Boss` picks the encounter for this launch; without it, `TargetBoss` in `silksongrl.cfg` does.
 `-Savestate` picks one of your DebugMod savestates (page * 10 + slot); see

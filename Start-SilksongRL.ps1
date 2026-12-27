@@ -21,6 +21,8 @@ $pythonExe = Join-Path $clientDir '.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $pythonExe)) {
     throw "Python environment missing: $pythonExe"
 }
+# Optional second environment with PyTorch for an AMD card (see README.md).
+$gpuPythonExe = Join-Path $clientDir '.venv-gpu\Scripts\python.exe'
 
 $config = Get-Content (Join-Path $clientDir 'server_config.json') -Raw | ConvertFrom-Json
 $gameRunning = Get-Process -Name 'Hollow Knight Silksong' -ErrorAction SilentlyContinue
@@ -96,7 +98,7 @@ if ($listener) {
     $listenerProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $($listener[0].OwningProcess)"
     $parentProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $($listenerProcess.ParentProcessId)"
     $isOurServer = ($listenerProcess.CommandLine -match 'launch\.py') -and `
-        (($listenerProcess.ExecutablePath -eq $pythonExe) -or ($parentProcess.ExecutablePath -eq $pythonExe))
+        (($listenerProcess.ExecutablePath -in $pythonExe, $gpuPythonExe) -or ($parentProcess.ExecutablePath -in $pythonExe, $gpuPythonExe))
     
     $latestSource = Get-ChildItem -LiteralPath $clientDir -File | `
         Where-Object { $_.Extension -eq '.py' -or $_.Name -eq 'server_config.json' } | `
@@ -223,7 +225,30 @@ if (-not $listener) {
     $logsDir = Join-Path $clientDir 'logs'
     New-Item -ItemType Directory -Path $logsDir -Force | Out-Null
     
-    $server = Start-Process -FilePath $pythonExe -ArgumentList '-u', 'launch.py', '--no-game', '--num-envs', $Instances `
+    # Lace 1's small network is not played from the screen and is fastest on the processor.
+    $targetBoss = $Boss
+    if (-not $targetBoss) {
+        $modConfigFile = Join-Path $GameDir 'BepInEx\config\silksongrl.cfg'
+        if ((Test-Path -LiteralPath $modConfigFile) -and
+            (Get-Content -LiteralPath $modConfigFile -Raw) -match '(?m)^TargetBoss\s*=\s*(\S+)') { $targetBoss = $Matches[1] }
+        else { $targetBoss = 'Lace_1' }
+    }
+    $serverPython = $pythonExe
+    if ($targetBoss -ne 'Lace_1' -and (Test-Path -LiteralPath $gpuPythonExe)) {
+        # Really use the card: a driver problem can show up only then.
+        $probe = Start-Process -FilePath $gpuPythonExe -WindowStyle Hidden -PassThru -ArgumentList '-c',
+            '"import torch; a = torch.ones(64, 64, device=''cuda''); assert (a @ a).sum().item() == 262144"'
+        $null = $probe.Handle  # keeps ExitCode readable
+        if ($probe.WaitForExit(60000) -and $probe.ExitCode -eq 0) {
+            $serverPython = $gpuPythonExe
+            Write-Host 'Training on the graphics card.' -ForegroundColor Green
+        } else {
+            if (-not $probe.HasExited) { $probe.Kill() }
+            Write-Host 'The graphics card is not usable right now; training on the processor instead.' -ForegroundColor Yellow
+        }
+    }
+
+    $server = Start-Process -FilePath $serverPython -ArgumentList '-u', 'launch.py', '--no-game', '--num-envs', $Instances `
         -WorkingDirectory $clientDir -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput (Join-Path $logsDir 'server.log') `
         -RedirectStandardError (Join-Path $logsDir 'server-error.log')

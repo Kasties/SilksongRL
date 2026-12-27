@@ -8,6 +8,7 @@ models/
 # Python
 __pycache__/
 .venv/
+.venv-gpu/
 
 # Visual Studio / .NET
 .vs/

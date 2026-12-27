@@ -256,6 +256,15 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         await self.step(b, 0)
         self.assertIsNone(self.server.failure)
 
+    def test_automatic_threads_only_for_screen_networks_on_the_processor(self):
+        self.addCleanup(torch.set_num_threads, 1)
+        server = ParallelRLSocketServer(num_envs=1, device='cpu')
+        for kind, expected in (('hybrid', min(8, os.cpu_count())), ('vector', 1)):
+            with patch.object(rl_core, 'initialize_model', side_effect=RuntimeError):
+                with self.assertRaises(RuntimeError):
+                    server.initialize({'observation_type': kind, 'observation_size': 1, 'boss_name': 'x', 'action_space_shape': [2]})
+            self.assertEqual(torch.get_num_threads(), expected)
+
 
 class ObservationTests(unittest.TestCase):
     """The screen-seeing encounters: frame stacks, what each network sees, and a real update."""

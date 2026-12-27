@@ -6,6 +6,7 @@ the transition the last action led to as JSON (may be empty), then the observati
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import math
 import struct
 
@@ -27,16 +28,17 @@ HEARTBEAT_SECONDS = 5  # Must stay below the mod's 30 second read timeout.
 
 class ParallelRLSocketServer:
     def __init__(self, host='localhost', port=8000, num_envs=1, rollout_steps=2048,
-                 inference_batch_ms=1.0, torch_threads=1, device='auto'):
+                 inference_batch_ms=1.0, torch_threads='auto', device='auto'):
         if not 1 <= num_envs <= 32 or rollout_steps < 2:
             raise ValueError('Expected 1-32 workers and at least two rollout steps')
-        if not 0 <= inference_batch_ms <= 20 or torch_threads < 1:
+        if not 0 <= inference_batch_ms <= 20 or (torch_threads != 'auto' and int(torch_threads) < 1):
             raise ValueError('Invalid inference batch delay or torch thread count')
         self.host, self.port = host, port
         self.num_envs, self.rollout_steps = num_envs, rollout_steps
         self.batch_delay = inference_batch_ms / 1000 if num_envs > 1 else 0
         self.device = device
-        torch.set_num_threads(torch_threads)
+        self.torch_threads = torch_threads
+        torch.set_num_threads(1 if torch_threads == 'auto' else int(torch_threads))
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ppo')
         self.collector = None
         self.signature = None
@@ -110,6 +112,11 @@ class ParallelRLSocketServer:
         await writer.drain()
 
     def initialize(self, payload):
+        if self.torch_threads == 'auto':
+            # Extra threads only help the screen network, and only when no GPU runs it.
+            on_gpu = self.device != 'cpu' and torch.cuda.is_available()
+            screen = payload.get('observation_type', 'vector') != 'vector'
+            torch.set_num_threads(min(8, os.cpu_count() or 1) if screen and not on_gpu else 1)
         response = rl_core.initialize_model(payload['observation_size'], payload['boss_name'],
             payload['action_space_shape'], payload.get('observation_type', 'vector'),
             payload.get('vector_obs_size'), payload.get('visual_width', 0),
@@ -117,6 +124,8 @@ class ParallelRLSocketServer:
         self.collector = ParallelCollector(rl_core.model, self.num_envs, self.rollout_steps,
             rl_core.checkpoint_path_for(payload['boss_name']))
         model = self.collector.model
+        name = torch.cuda.get_device_name(model.device) if model.device.type == 'cuda' else 'processor'
+        print(f'[Parallel] Running the network on: {name} ({torch.get_num_threads()} thread(s))')
         metadata = {key: value for key, value in payload.items() if key != 'worker_id'}
         metadata.update({'boss': payload['boss_name'], 'num_envs': self.num_envs,
             'checkpoint_loaded': response['checkpoint_loaded'],

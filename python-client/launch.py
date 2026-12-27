@@ -72,7 +72,7 @@ class TrainingServer:
             host, port, num_envs=games,
             rollout_steps=int(settings.get("rollout_steps", 2048)),
             inference_batch_ms=float(settings.get("inference_batch_ms", 1)),
-            torch_threads=int(settings.get("torch_threads", 1)),
+            torch_threads=settings.get("torch_threads", "auto"),
             device=settings.get("device", "auto"))
         self.listening = threading.Event()
         self.loop = self.task = None
