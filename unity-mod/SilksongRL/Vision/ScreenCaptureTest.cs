@@ -19,20 +19,20 @@ namespace SilksongRL
     ///   Shift + Arrow: Adjust by 50px
     ///   Tab: Cycle through margins (Top → Bottom → Left → Right)
     /// 
-    /// Add to RLManager with: gameObject.AddComponent&lt;ScreenCaptureTest&gt;();
+    /// RLManager toggles it with L.
     /// </summary>
     public class ScreenCaptureTest : MonoBehaviour
     {
         private ScreenCapture screenCapture;
         private Texture2D displayTexture;
-        private bool showPreview = false;
+        public static bool ShowPreview { get; private set; }
         private bool cropAdjustMode = false;
-        private string lastSavePath = "";
         private int captureCount = 0;
-        
-        private const int CAPTURE_WIDTH = 84;
-        private const int CAPTURE_HEIGHT = 84;
-        
+
+        // Used when the encounter has no visual observation to copy
+        private int captureWidth = 84;
+        private int captureHeight = 84;
+
         private int cropTop = 0;
         private int cropBottom = 0;
         private int cropLeft = 0;
@@ -48,16 +48,31 @@ namespace SilksongRL
         private GUIStyle normalStyle;
         private GUIStyle selectedStyle;
 
-        private void Awake()
+        /// <summary>
+        /// Copies the size and crop of the encounter's capture, so the preview shows what the agent sees.
+        /// Its own capture though, so adjusting the crop here never touches training.
+        /// </summary>
+        public void Initialize(ScreenCapture encounterCapture)
         {
-            RLManager.StaticLogger?.LogInfo("ScreenCapture Test loaded. F8=capture, F9=preview, F10=crop adjust");
-            
-            screenCapture = new ScreenCapture(CAPTURE_WIDTH, CAPTURE_HEIGHT, cropTop, cropBottom, cropLeft, cropRight);
-            
-            displayTexture = new Texture2D(CAPTURE_WIDTH, CAPTURE_HEIGHT, TextureFormat.RGB24, false);
+            if (encounterCapture != null)
+            {
+                captureWidth = encounterCapture.Width;
+                captureHeight = encounterCapture.Height;
+                (cropTop, cropBottom, cropLeft, cropRight) = encounterCapture.CropMargins;
+            }
+
+            RLManager.StaticLogger?.LogInfo(
+                $"ScreenCapture Test loaded ({captureWidth}x{captureHeight}). F8=capture, F9=preview, F10=crop adjust");
+
+            screenCapture = new ScreenCapture(captureWidth, captureHeight, cropTop, cropBottom, cropLeft, cropRight);
+            screenCapture.SmoothDownscale = encounterCapture != null && encounterCapture.SmoothDownscale;
+
+            displayTexture = new Texture2D(captureWidth, captureHeight, TextureFormat.RGB24, false);
             displayTexture.filterMode = FilterMode.Point;
-            
-            previewRect = new Rect(10, 10, CAPTURE_WIDTH * PREVIEW_SCALE, CAPTURE_HEIGHT * PREVIEW_SCALE);
+
+            // Top right, under the ping
+            float w = captureWidth * PREVIEW_SCALE;
+            previewRect = new Rect(Screen.width - w - 10, 40, w, captureHeight * PREVIEW_SCALE);
         }
 
         private void Start()
@@ -89,8 +104,8 @@ namespace SilksongRL
             // F9: Toggle live preview
             if (Input.GetKeyDown(KeyCode.F9))
             {
-                showPreview = !showPreview;
-                RLManager.StaticLogger?.LogInfo($"Preview display: {(showPreview ? "ON" : "OFF")}");
+                ShowPreview = !ShowPreview;
+                RLManager.StaticLogger?.LogInfo($"Preview display: {(ShowPreview ? "ON" : "OFF")}");
             }
             
             // F10: Toggle crop adjustment mode
@@ -101,7 +116,7 @@ namespace SilksongRL
             }
             
             // Crop adjustment controls (only when preview is on and adjust mode is active)
-            if (showPreview && cropAdjustMode)
+            if (ShowPreview && cropAdjustMode)
             {
                 HandleCropAdjustment();
             }
@@ -167,7 +182,7 @@ namespace SilksongRL
 
         private void LateUpdate()
         {
-            if (showPreview)
+            if (ShowPreview)
             {
                 StartCoroutine(UpdatePreview());
             }
@@ -186,7 +201,7 @@ namespace SilksongRL
                 yield break;
             }
             
-            Texture2D saveTexture = new Texture2D(CAPTURE_WIDTH, CAPTURE_HEIGHT, TextureFormat.RGB24, false);
+            Texture2D saveTexture = new Texture2D(captureWidth, captureHeight, TextureFormat.RGB24, false);
             Color[] colors = new Color[greyscaleData.Length];
             
             for (int i = 0; i < greyscaleData.Length; i++)
@@ -206,14 +221,13 @@ namespace SilksongRL
             string colorPath = savePath.Replace(".png", "_color.png");
             SaveColorCapture(colorPath);
             
-            lastSavePath = savePath;
             captureCount++;
             
             var (croppedW, croppedH) = screenCapture.GetCroppedDimensions();
             
             RLManager.StaticLogger?.LogInfo($"Saved greyscale capture to: {savePath}");
             RLManager.StaticLogger?.LogInfo($"Saved color capture to: {colorPath}");
-            RLManager.StaticLogger?.LogInfo($"Cropped region: {croppedW}x{croppedH} -> Output: {CAPTURE_WIDTH}x{CAPTURE_HEIGHT}");
+            RLManager.StaticLogger?.LogInfo($"Cropped region: {croppedW}x{croppedH} -> Output: {captureWidth}x{captureHeight}");
             RLManager.StaticLogger?.LogInfo($"Crop margins: T:{cropTop} B:{cropBottom} L:{cropLeft} R:{cropRight}");
             
             Object.Destroy(saveTexture);
@@ -221,25 +235,22 @@ namespace SilksongRL
 
         private void SaveColorCapture(string path)
         {
-            int screenW = Screen.width;
-            int screenH = Screen.height;
-            int croppedW = screenW - cropLeft - cropRight;
-            int croppedH = screenH - cropTop - cropBottom;
+            var (croppedW, croppedH) = screenCapture.GetCroppedDimensions();
             
             if (croppedW <= 0 || croppedH <= 0) return;
             
             Texture2D croppedScreen = new Texture2D(croppedW, croppedH, TextureFormat.RGB24, false);
-            croppedScreen.ReadPixels(new Rect(cropLeft, cropBottom, croppedW, croppedH), 0, 0);
+            croppedScreen.ReadPixels(new Rect(ScreenCapture.ScaleCrop(cropLeft), ScreenCapture.ScaleCrop(cropBottom), croppedW, croppedH), 0, 0);
             croppedScreen.Apply();
             
-            RenderTexture rt = new RenderTexture(CAPTURE_WIDTH, CAPTURE_HEIGHT, 0);
+            RenderTexture rt = new RenderTexture(captureWidth, captureHeight, 0);
             rt.filterMode = FilterMode.Bilinear;
             
             Graphics.Blit(croppedScreen, rt);
             
             RenderTexture.active = rt;
-            Texture2D downsized = new Texture2D(CAPTURE_WIDTH, CAPTURE_HEIGHT, TextureFormat.RGB24, false);
-            downsized.ReadPixels(new Rect(0, 0, CAPTURE_WIDTH, CAPTURE_HEIGHT), 0, 0);
+            Texture2D downsized = new Texture2D(captureWidth, captureHeight, TextureFormat.RGB24, false);
+            downsized.ReadPixels(new Rect(0, 0, captureWidth, captureHeight), 0, 0);
             downsized.Apply();
             RenderTexture.active = null;
             
@@ -281,42 +292,28 @@ namespace SilksongRL
                 selectedStyle.normal.textColor = Color.yellow;
             }
             
-            if (showPreview && displayTexture != null)
+            if (ShowPreview && displayTexture != null)
             {
                 GUI.DrawTexture(new Rect(previewRect.x - 2, previewRect.y - 2, 
                     previewRect.width + 4, previewRect.height + 4), Texture2D.blackTexture);
                 
                 GUI.DrawTexture(previewRect, displayTexture);
                 
-                float infoY = previewRect.y + previewRect.height + 5;
-                GUI.Label(new Rect(previewRect.x, infoY, 300, 20), 
-                    $"Output: {CAPTURE_WIDTH}x{CAPTURE_HEIGHT}", normalStyle);
-                
                 if (cropAdjustMode)
                 {
-                    float cropInfoY = infoY + 20;
-                    GUI.Label(new Rect(previewRect.x, cropInfoY, 300, 20), 
+                    // Labels are 335 wide, so right-aligned to stay on screen
+                    float cropInfoX = previewRect.xMax - 335;
+                    float cropInfoY = previewRect.y + previewRect.height + 5;
+                    GUI.Label(new Rect(cropInfoX, cropInfoY, 300, 20), 
                         "Crop Margins (Tab to select, ↑↓ to adjust):", normalStyle);
                     
                     cropInfoY += 18;
-                    DrawMarginLabel(previewRect.x, cropInfoY, "Top", cropTop, CropMargin.Top);
-                    DrawMarginLabel(previewRect.x + 80, cropInfoY, "Bottom", cropBottom, CropMargin.Bottom);
-                    DrawMarginLabel(previewRect.x + 175, cropInfoY, "Left", cropLeft, CropMargin.Left);
-                    DrawMarginLabel(previewRect.x + 255, cropInfoY, "Right", cropRight, CropMargin.Right);
+                    DrawMarginLabel(cropInfoX, cropInfoY, "Top", cropTop, CropMargin.Top);
+                    DrawMarginLabel(cropInfoX + 80, cropInfoY, "Bottom", cropBottom, CropMargin.Bottom);
+                    DrawMarginLabel(cropInfoX + 175, cropInfoY, "Left", cropLeft, CropMargin.Left);
+                    DrawMarginLabel(cropInfoX + 255, cropInfoY, "Right", cropRight, CropMargin.Right);
                 }
             }
-            
-            string helpText = "F8: Save | F9: Preview | F10: Crop Adjust";
-            if (cropAdjustMode)
-            {
-                helpText += " [ACTIVE - Tab/↑↓/Shift]";
-            }
-            if (!string.IsNullOrEmpty(lastSavePath))
-            {
-                helpText += $"\nLast: {Path.GetFileName(lastSavePath)}";
-            }
-            
-            GUI.Label(new Rect(10, Screen.height - 50, 500, 45), helpText, normalStyle);
         }
 
         private void DrawMarginLabel(float x, float y, string name, int value, CropMargin margin)
@@ -341,6 +338,7 @@ namespace SilksongRL
 
         private void OnDestroy()
         {
+            ShowPreview = false;
             screenCapture?.Dispose();
             
             if (displayTexture != null)

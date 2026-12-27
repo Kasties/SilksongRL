@@ -5,8 +5,9 @@ param(
     [string]$SaveDataSource = (Join-Path $env:USERPROFILE 'AppData\LocalLow\Team Cherry\Hollow Knight Silksong'),
     # Goes from the main menu into the fight and starts the agent.
     [switch]$AutoStart,
-    # Override the [AutoStart] settings in silksongrl.cfg.
-    [ValidateRange(0, 4)][int]$SaveSlot,
+    # Boss to fight this time; without it, TargetBoss in silksongrl.cfg decides.
+    [ValidateSet('Lace_1', 'Lace_2', 'Savage_Beastfly', 'Karmelita')][string]$Boss,
+    # DebugMod savestate to reset to (page * 10 + slot), overriding silksongrl.cfg. -1 picks automatically.
     [ValidateRange(-1, 999)][int]$Savestate,
     [switch]$PrepareOnly
 )
@@ -78,9 +79,15 @@ if (Test-Path -LiteralPath $csproj) {
 $builtMod = Join-Path $PSScriptRoot 'unity-mod\SilksongRL\bin\Release\SilksongRL.dll'
 $installedMod = Join-Path $GameDir 'BepInEx\plugins\SilksongRL.dll'
 
-$modNeedsUpdate = (Test-Path -LiteralPath $builtMod) -and `
-    ((-not (Test-Path -LiteralPath $installedMod)) -or `
-    ((Get-FileHash -LiteralPath $builtMod).Hash -ne (Get-FileHash -LiteralPath $installedMod).Hash))
+# The shipped savestates go in a folder next to the DLL.
+$savestateSource = Join-Path $PSScriptRoot 'savestates'
+$savestateTarget = Join-Path (Split-Path $installedMod) 'savestates'
+$installPairs = @([pscustomobject]@{ Source = $builtMod; Target = $installedMod })
+$installPairs += Get-ChildItem -LiteralPath $savestateSource -Filter '*.json' | ForEach-Object {
+    [pscustomobject]@{ Source = $_.FullName; Target = (Join-Path $savestateTarget $_.Name) } }
+$modNeedsUpdate = (Test-Path -LiteralPath $builtMod) -and @($installPairs | Where-Object {
+    -not (Test-Path -LiteralPath $_.Target) -or
+    (Get-FileHash -LiteralPath $_.Source).Hash -ne (Get-FileHash -LiteralPath $_.Target).Hash }).Count -gt 0
 
 $listener = Get-NetTCPConnection -LocalPort $config.port -State Listen -ErrorAction SilentlyContinue
 $serverNeedsUpdate = $false
@@ -123,12 +130,8 @@ if ($modNeedsUpdate) {
         Copy-Item -LiteralPath $installedMod -Destination (Join-Path $backupDir "SilksongRL-backup-$timestamp.dll")
     }
 
-    $pluginsDir = Split-Path -Path $installedMod -Parent
-    if (-not (Test-Path -LiteralPath $pluginsDir)) {
-        New-Item -ItemType Directory -Path $pluginsDir -Force | Out-Null
-    }
-
-    Copy-Item -LiteralPath $builtMod -Destination $installedMod -Force
+    New-Item -ItemType Directory -Path $savestateTarget -Force | Out-Null
+    foreach ($pair in $installPairs) { Copy-Item -LiteralPath $pair.Source -Destination $pair.Target -Force }
     Write-Host 'Installed updated SilksongRL mod.' -ForegroundColor Green
 }
 
@@ -220,7 +223,7 @@ if (-not $listener) {
     $logsDir = Join-Path $clientDir 'logs'
     New-Item -ItemType Directory -Path $logsDir -Force | Out-Null
     
-    $server = Start-Process -FilePath $pythonExe -ArgumentList '-u', 'launch.py', '--transport', 'socket_parallel', '--num-envs', $Instances `
+    $server = Start-Process -FilePath $pythonExe -ArgumentList '-u', 'launch.py', '--no-game', '--num-envs', $Instances `
         -WorkingDirectory $clientDir -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput (Join-Path $logsDir 'server.log') `
         -RedirectStandardError (Join-Path $logsDir 'server-error.log')
@@ -253,15 +256,19 @@ if ($workerFolders) {
         # Explicit log path also keeps Unity's own logs separate.
         $startInfo.Arguments = '-screen-fullscreen 0 -logFile "' + (Join-Path $worker.Directory 'Player.log') + '"'
         $modConfig = Get-Content (Join-Path $worker.Directory 'BepInEx\config\silksongrl.cfg') -Raw
-        if ($modConfig -match '(?m)^TargetBoss\s*=\s*Lace_1\s*$') {
+        # Lace 1 is not played from the screen, so its window can be small.
+        if ($Boss -eq 'Lace_1' -or (-not $Boss -and $modConfig -match '(?m)^TargetBoss\s*=\s*Lace_1\s*$')) {
             $startInfo.Arguments += ' -screen-width 960 -screen-height 540'
+        } else {
+            # Unity would otherwise reuse the size of the last game started.
+            $startInfo.Arguments += ' -screen-width 1280 -screen-height 720'
         }
         $startInfo.EnvironmentVariables['SILKSONGRL_WORKER_ID'] = [string]$worker.Id
         $startInfo.EnvironmentVariables['SILKSONGRL_DATA_DIR'] = $worker.Profile
         $startInfo.EnvironmentVariables['SILKSONGRL_PORT'] = [string]$config.port
         $startInfo.EnvironmentVariables['SILKSONGRL_SPEED'] = $Speed.ToString([Globalization.CultureInfo]::InvariantCulture)
         $startInfo.EnvironmentVariables['SILKSONGRL_AUTO_START'] = $(if ($AutoStart) { '1' } else { '0' })
-        if ($PSBoundParameters.ContainsKey('SaveSlot')) { $startInfo.EnvironmentVariables['SILKSONGRL_SAVE_SLOT'] = [string]$SaveSlot }
+        if ($Boss) { $startInfo.EnvironmentVariables['SILKSONGRL_BOSS'] = $Boss }
         if ($PSBoundParameters.ContainsKey('Savestate')) { $startInfo.EnvironmentVariables['SILKSONGRL_SAVESTATE'] = [string]$Savestate }
         $startInfo.EnvironmentVariables['SteamAppId'] = '1030300'
         $startInfo.EnvironmentVariables['SteamGameId'] = '1030300'
@@ -271,7 +278,7 @@ if ($workerFolders) {
 }
 
 Write-Host "Shared trainer: port $($config.port), $Instances worker(s), target speed $($Speed)x. Logs: $clientDir\logs" -ForegroundColor Green
-if ($AutoStart) { Write-Host 'Each new game opens its save, loads the boss savestate and starts the agent by itself.' }
-else { Write-Host 'In each window, load the boss fight and save a quickslot, then press P (or use -AutoStart).' }
+if ($AutoStart) { Write-Host 'Each new game goes straight into the fight and starts the agent by itself.' }
+else { Write-Host 'In each window, load any save and press P; the mod loads the fight itself (or use -AutoStart).' }
 Write-Host 'P pauses that game''s agent; press P again to resume. If a game closes, run this launcher again to restart just that one.'
 Write-Host "TensorBoard: & '$clientDir\.venv\Scripts\tensorboard.exe' --logdir '$clientDir\logs\training'  then open http://localhost:6006"

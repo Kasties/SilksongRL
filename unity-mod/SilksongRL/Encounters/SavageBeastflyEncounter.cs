@@ -19,6 +19,7 @@ namespace SilksongRL
 
         private const int VISUAL_WIDTH = 84;
         private const int VISUAL_HEIGHT = 84;
+        private const int VISUAL_FRAMES = 1;
         private const int CROP_TOP = 140;
         private const int CROP_BOTTOM = 150;
         private const int CROP_LEFT = 60;
@@ -42,6 +43,9 @@ namespace SilksongRL
 
         public string ArenaScene => null;
 
+        public int[] HeroHealthIndices { get; } = { 4 };
+        public int[] BossHealthIndices { get; } = { 9 };
+
         public ActionSpaceType GetActionSpaceType()
         {
             return ActionSpaceType.Extended;
@@ -57,9 +61,9 @@ namespace SilksongRL
             return vectorObsSize;
         }
 
-        public (int width, int height) GetVisualObservationSize()
+        public (int width, int height, int frames) GetVisualObservationSize()
         {
-            return (VISUAL_WIDTH, VISUAL_HEIGHT);
+            return (VISUAL_WIDTH, VISUAL_HEIGHT, VISUAL_FRAMES);
         }
 
         public bool IsEncounterMatch(HealthManager hm)
@@ -176,6 +180,18 @@ namespace SilksongRL
         public float GetMaxHP()
         {
             return MAX_BOSS_HP;
+        }
+
+        // Savestate we reset to, in the savestates folder next to SilksongRL.dll.
+        // Recorded at a position that triggers the Savage Beastfly fight.
+        public string GetSavestateFile()
+        {
+            return "savage_beastfly.json";
+        }
+
+        public bool StartFight(HealthManager boss)
+        {
+            return true;
         }
 
     }

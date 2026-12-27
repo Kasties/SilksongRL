@@ -85,6 +85,12 @@
     <Reference Include="UnityEngine">
       <HintPath>$(GameDir)\Hollow Knight Silksong_Data\Managed\UnityEngine.dll</HintPath>
     </Reference>
+    <Reference Include="UnityEngine.AnimationModule">
+      <HintPath>$(GameDir)\Hollow Knight Silksong_Data\Managed\UnityEngine.AnimationModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.AudioModule">
+      <HintPath>$(GameDir)\Hollow Knight Silksong_Data\Managed\UnityEngine.AudioModule.dll</HintPath>
+    </Reference>
     <Reference Include="UnityEngine.CoreModule">
       <HintPath>$(GameDir)\Hollow Knight Silksong_Data\Managed\UnityEngine.CoreModule.dll</HintPath>
     </Reference>
@@ -115,10 +121,17 @@
     <Reference Include="UnityEngine.IMGUIModule">
       <HintPath>$(GameDir)\Hollow Knight Silksong_Data\Managed\UnityEngine.IMGUIModule.dll</HintPath>
     </Reference>
+    <Reference Include="UnityEngine.TextRenderingModule">
+      <HintPath>$(GameDir)\Hollow Knight Silksong_Data\Managed\UnityEngine.TextRenderingModule.dll</HintPath>
+    </Reference>
   </ItemGroup>
   <ItemGroup>
     <Compile Include="ActionManager.cs" />
+    <Compile Include="ActionOverlay.cs" />
+    <Compile Include="BossHealthBar.cs" />
+    <Compile Include="Encounters\BossStateLogger.cs" />
     <Compile Include="Encounters\IBossEncounter.cs" />
+    <Compile Include="Encounters\KarmelitaEncounter.cs" />
     <Compile Include="Encounters\LaceEncounter.cs" />
     <Compile Include="Encounters\LaceSecondEncounter.cs" />
     <Compile Include="Encounters\SavageBeastflyEncounter.cs" />
@@ -126,15 +139,22 @@
     <Compile Include="RLManager.cs" />
     <Compile Include="TrainingClock.cs" />
     <Compile Include="WorkerIsolation.cs" />
+    <Compile Include="SaveStates\AutoStart.cs" />
+    <Compile Include="SaveStates\DebugModSaveStates.cs" />
+    <Compile Include="SaveStates\EncounterSaveState.cs" />
+    <Compile Include="SaveStates\GameReadiness.cs" />
+    <Compile Include="SaveStates\LethalDamagePatch.cs" />
+    <Compile Include="SaveStates\SaveSuppression.cs" />
     <Compile Include="Vision\ScreenCapture.cs" />
     <Compile Include="Vision\ScreenCaptureOld.cs" />
     <Compile Include="Vision\ScreenCaptureTest.cs" />
     <Compile Include="Vision\ScreenCaptureUpdater.cs" />
     <Compile Include="SocketClient.cs" />
     <Compile Include="TrainingEpisodeManager.cs" />
-    <Compile Include="DebugModReload.cs" />
-    <Compile Include="AutoLoader.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Icons\*.png" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>

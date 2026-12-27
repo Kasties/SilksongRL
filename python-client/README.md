@@ -54,15 +54,16 @@ so training can continue. The GIF file is overwritten each time; TensorBoard's e
 file keeps every logged replay, so it grows over long hybrid sessions.
 
 **The current Lace 1 setup uses vector observations, so it logs all metrics but
-cannot produce a gameplay replay.** Lace 2 and Savage Beastfly support hybrid
-observations. Do not change a checkpoint's observation format just to enable video.
+cannot produce a gameplay replay.** Lace 2, Savage Beastfly and
+Karmelita see the screen. Do not change a checkpoint's observation format just to enable video.
 
 ## Install the updated mod
 
-Reward breakdowns require the rebuilt `SilksongRL.dll`; an older mod still works,
-but only sends total rewards. Build the Release configuration, then, with the game
+The trainer and `SilksongRL.dll` must match: mod 1.2.0 speaks protocol 4, and older mods
+are refused with a message. Build the Release configuration, then, with the game
 closed, copy `unity-mod/SilksongRL/bin/Release/SilksongRL.dll` to the game's
-`BepInEx/plugins/SilksongRL.dll` (paths are relative to the repository root).
+`BepInEx/plugins/SilksongRL.dll` and the `savestates` folder next to it (paths are
+relative to the repository root).
 On this machine, close the game and run `Start-SilksongRL.cmd`: the launcher installs
 the rebuilt mod and restarts its server when Python sources or configuration have
 changed. It resumes the saved checkpoint; unsaved in-memory training is not carried

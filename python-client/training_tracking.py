@@ -139,7 +139,8 @@ class TrainingTracker:
             episode.components[key] += float(value)
         if self.video.get('enabled', False) and isinstance(obs, dict) and 'visual' in obs:
             if (episode.length - 1) % self.stride == 0 or done:
-                episode.frames.append((np.clip(obs['visual'][0], 0, 1) * 255).astype(np.uint8))
+                # Unity's image rows run from the bottom up
+                episode.frames.append((np.clip(obs['visual'][-1][::-1], 0, 1) * 255).astype(np.uint8))
         if not done:
             return
         self.episode += 1
@@ -160,7 +161,7 @@ class TrainingTracker:
             metrics['episode/win'] = int(outcome == 1)
         if resolved:
             metrics['episode/win_rate_100'] = float(np.mean(resolved))
-        vector = obs.get('vector') if isinstance(obs, dict) else obs
+        vector = obs.get('state', obs.get('vector')) if isinstance(obs, dict) else obs
         if vector is not None and len(vector) >= 10:
             metrics['episode/final_hero_hp_fraction'] = float(vector[4])
             metrics['episode/final_boss_hp_fraction'] = float(vector[9])

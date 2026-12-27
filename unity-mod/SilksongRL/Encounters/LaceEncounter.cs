@@ -37,7 +37,7 @@ namespace SilksongRL
             Multihit = 10,
         }
 
-        private const int NUM_ATTACK_CATEGORIES = 11;
+        internal const int NUM_ATTACK_CATEGORIES = 11;
         private readonly int vectorObsSize = 10 + NUM_ATTACK_CATEGORIES;
 
         public string GetEncounterName()
@@ -46,6 +46,9 @@ namespace SilksongRL
         }
 
         public string ArenaScene => "Bone_East_12";
+
+        public int[] HeroHealthIndices { get; } = { 4 };
+        public int[] BossHealthIndices { get; } = { 9 };
 
         public ActionSpaceType GetActionSpaceType()
         {
@@ -62,9 +65,9 @@ namespace SilksongRL
             return vectorObsSize;
         }
 
-        public (int width, int height) GetVisualObservationSize()
+        public (int width, int height, int frames) GetVisualObservationSize()
         {
-            return (0, 0);
+            return (0, 0, 0);
         }
 
         public bool IsEncounterMatch(HealthManager hm)
@@ -235,6 +238,18 @@ namespace SilksongRL
         public float GetMaxHP()
         {
             return MAX_BOSS_HP;
+        }
+
+        // Savestate we reset to, in the savestates folder next to SilksongRL.dll.
+        // Recorded at a position that triggers the Lace 1 fight.
+        public string GetSavestateFile()
+        {
+            return "lace_1.json";
+        }
+
+        public bool StartFight(HealthManager boss)
+        {
+            return true;
         }
     }
 

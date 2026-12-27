@@ -53,8 +53,13 @@ namespace SilksongRL
         // Vector only: flat array of state values
         Vector,
 
-        // Hybrid: [vector_obs | visual_obs] - split and process separately
-        Hybrid
+        // Hybrid: [vector_obs | visual_obs] - split and process separately. Anything after the
+        // visual part is only there for the reward.
+        Hybrid,
+
+        // Visual: sent like Hybrid, but the vector is only there for the reward. The policy sees
+        // just the screen.
+        Visual
     }
 
     /// <summary>
@@ -70,10 +75,17 @@ namespace SilksongRL
         string GetEncounterName();
 
         /// <summary>
-        /// The scene the fight takes place in, used to find its savestate when auto-starting.
-        /// Null if unknown: the Savestate setting must then name the slot.
+        /// The scene the fight takes place in, used to find your own DebugMod savestate of it.
+        /// Null if unknown: the shipped savestate is used unless the Savestate setting names one.
         /// </summary>
         string ArenaScene { get; }
+
+        /// <summary>
+        /// Where Hornet's and the boss's health (0-1) sit in the observation. A fight's last
+        /// observation gets the health it really ended on written there.
+        /// </summary>
+        int[] HeroHealthIndices { get; }
+        int[] BossHealthIndices { get; }
 
         /// <summary>
         /// Gets the action space type for this encounter.
@@ -96,10 +108,11 @@ namespace SilksongRL
         int GetVectorObservationSize();
 
         /// <summary>
-        /// Gets the visual observation dimensions.
-        /// Returns (0, 0) for vector-only observations.
+        /// Gets the visual observation dimensions, and how many of the latest frames the policy sees.
+        /// Only the latest is sent: the server stacks them per game.
+        /// Returns (0, 0, 0) for vector-only observations.
         /// </summary>
-        (int width, int height) GetVisualObservationSize();
+        (int width, int height, int frames) GetVisualObservationSize();
 
         /// <summary>
         /// Checks if the given HealthManager matches this encounter.
@@ -145,32 +158,20 @@ namespace SilksongRL
         /// </summary>
         float GetMaxHP();
 
-
-        // NOTE:
-        // The following three methods are not currently used.
-        // They were needed because with the previous resetting mechanism
-        // the fight would not trigger immediately. This may still happen
-        // in certain encounters where we cannot reset straight into the fight.
-        // but would first need to move a bit to trigger it so keeping them
-        // just in case.
-
-        /*
         /// <summary>
-        /// Checks if the boss is in a dormant/inactive state.
-        /// Used during reset sequences to determine when the fight can resume.
+        /// Name of the savestate JSON this encounter resets to, found in the "savestates" folder
+        /// next to SilksongRL.dll. Override with SavestateFile in BepInEx/config/silksongrl.cfg.
+        ///
+        /// These are SilksongRL's own savestates, kept separate from DebugMod's savestate slots.
         /// </summary>
-        bool IsBossDormant(HealthManager boss);
+        string GetSavestateFile();
 
         /// <summary>
-        /// Returns the action the hero should take during reset to initiate the fight.
+        /// Called every frame of a reset once the savestate has loaded and the boss exists, until it
+        /// returns true and the episode starts. Where the savestate drops the hero into the fight this
+        /// is just true; a fight that has to be started is started here, and waited for.
         /// </summary>
-        Action GetResetAction(HeroController hero, HealthManager boss);
-
-        /// <summary>
-        /// Checks if the reset sequence is complete and training can resume.
-        /// </summary>
-        bool IsResetComplete(HeroController hero, HealthManager boss);
-        */
+        bool StartFight(HealthManager boss);
     }
 }
 

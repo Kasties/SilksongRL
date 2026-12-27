@@ -24,13 +24,22 @@ namespace SilksongRL
         private bool bossDeathObserved;
         private const int STUCK_STEP_THRESHOLD = 5000;
         private int consecutiveStuckSteps;
-        private bool resetStarted;
         private bool sawReset;
         private int endingBossId;
-        private float nextResetAttempt;
+
+        // Real time, since training usually runs at a raised timescale
+        private const float LOAD_RETRY_SECONDS = 0.25f;
+        private const float RESET_TIMEOUT_SECONDS = 15f;
+        // A load that stalls partway can go through when loaded again
+        private const int MAX_RESET_RETRIES = 3;
+        private bool resetStarted, loadStarted;
+        private float nextResetAttempt, attemptStarted;
+        private int resetRetries;
 
         public System.Func<bool> OnRequestReset;
         public System.Action OnResetComplete;
+        public System.Action OnWaitingForFight;
+        public System.Action<string> OnResetFailed;
 
         public TrainingEpisodeManager(IBossEncounter encounter) 
         { 
@@ -109,19 +118,51 @@ namespace SilksongRL
             RLManager.StaticLogger?.LogInfo($"[TrainingEpisodeManager] Episode ended: {state} ({reason})");
         }
 
+        /// <summary>Begin a run by loading the fight, wherever Hornet is now.</summary>
+        public void StartWithReset(HealthManager boss)
+        {
+            ClearEpisode();
+            End(EpisodeState.Interrupted, "run_started", boss);
+        }
+
         public bool HandleResetSequence(HeroController hero, HealthManager boss, bool loading = false)
         {
             if (CurrentState == EpisodeState.Training) return false;
 
-            if (!resetStarted) 
-            { 
-                resetStarted = true; 
-                nextResetAttempt = Time.unscaledTime; 
+            float now = Time.unscaledTime;
+            if (!resetStarted)
+            {
+                resetStarted = true;
+                nextResetAttempt = attemptStarted = now;
             }
 
-            if (loading || boss == null || hero == null) 
+            if (loading || boss == null || hero == null)
             {
                 sawReset = true;
+            }
+
+            if (loading && !loadStarted)
+            {
+                // Someone else's load (the player's, say). Ride it out rather than stack another on it.
+                loadStarted = true;
+                attemptStarted = now;
+            }
+
+            if (now - attemptStarted >= RESET_TIMEOUT_SECONDS)
+            {
+                string problem = !loadStarted ? "DebugMod refused to load the savestate" :
+                    loading ? "the savestate load did not finish" :
+                    boss == null ? "the boss did not appear; does the savestate drop Hornet into the encounter?" :
+                    "the fight did not start";
+                if (resetRetries >= MAX_RESET_RETRIES)
+                {
+                    OnResetFailed?.Invoke(problem);
+                    return true;
+                }
+                resetRetries++;
+                RLManager.StaticLogger?.LogWarning($"[TrainingEpisodeManager] Reset stalled: {problem}. Retrying ({resetRetries}/{MAX_RESET_RETRIES})");
+                loadStarted = false;
+                nextResetAttempt = attemptStarted = now;
             }
 
             if (loading) return true;
@@ -133,28 +174,27 @@ namespace SilksongRL
             }
 
             bool ready = hero != null && boss != null && hero.playerData.health > 0 && !hero.cState.dead && boss.hp > 0;
-            
+
             // Complete reset if ready and either instance ID changed or we saw a reload
-            if (ready && (sawReset || (boss.GetInstanceID() != endingBossId)))
+            if (ready && (sawReset ? loadStarted : boss.GetInstanceID() != endingBossId))
             {
+                if (!encounter.StartFight(boss))
+                {
+                    OnWaitingForFight?.Invoke();
+                    return true;
+                }
                 ResetEpisode();
                 return false;
             }
 
-            if (Time.unscaledTime >= nextResetAttempt)
+            if (!loadStarted && now >= nextResetAttempt)
             {
-                nextResetAttempt = Time.unscaledTime + 0.25f;
-                if (OnRequestReset != null)
+                nextResetAttempt = now + LOAD_RETRY_SECONDS;
+                if (OnRequestReset != null && OnRequestReset.Invoke())
                 {
-                    if (OnRequestReset.Invoke())
-                    {
-                        sawReset = true;
-                        RLManager.StaticLogger?.LogInfo("[TrainingEpisodeManager] Quickslot reload started");
-                    }
-                }
-                else
-                {
-                    RLManager.StaticLogger?.LogWarning("[TrainingEpisodeManager] OnRequestReset is not hooked!");
+                    loadStarted = sawReset = true;
+                    attemptStarted = now;
+                    RLManager.StaticLogger?.LogInfo("[TrainingEpisodeManager] Savestate load started");
                 }
             }
 
@@ -163,12 +203,18 @@ namespace SilksongRL
 
         public void ResetEpisode()
         {
+            ClearEpisode();
+            OnResetComplete?.Invoke();
+        }
+
+        private void ClearEpisode()
+        {
             CurrentState = EpisodeState.Training;
             OutcomeReason = "none";
             armed = heroDeathObserved = bossDeathObserved = false;
-            resetStarted = sawReset = false;
+            resetStarted = loadStarted = sawReset = false;
+            resetRetries = 0;
             consecutiveStuckSteps = 0;
-            OnResetComplete?.Invoke();
         }
     }
 }

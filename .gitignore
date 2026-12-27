@@ -14,3 +14,4 @@ __pycache__/
 [Bb]in/
 [Oo]bj/
 *.csproj.user
+python-client/instances/

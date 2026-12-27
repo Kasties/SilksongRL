@@ -1,11 +1,10 @@
 {
-    "transport": "socket_parallel",
     "parallel": {
         "num_envs": 2,
         "rollout_steps": 2048,
         "inference_batch_ms": 1,
         "torch_threads": 1,
-        "device": "cpu"
+        "device": "auto"
     },
     "host": "localhost",
     "port": 8000,

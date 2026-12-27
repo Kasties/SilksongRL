@@ -17,7 +17,10 @@ namespace SilksongRL
         Basic,
 
         // Extended: move, look, jump, attack, dash (5 actions)
-        Extended
+        Extended,
+
+        // ExtendedBind: Extended, with bind as a third choice in the attack slot (none/attack/bind)
+        ExtendedBind
     }
 
     public class Action
@@ -28,6 +31,7 @@ namespace SilksongRL
         public bool attack;
         // Extended action space fields
         public bool dash;
+        public bool bind;
 
 
         public Action()
@@ -37,6 +41,7 @@ namespace SilksongRL
             jump = false;
             attack = false;
             dash = false;
+            bind = false;
         }
     }
 
@@ -54,37 +59,44 @@ namespace SilksongRL
                     return new int[] { 3, 3, 2, 2 };        // move(3), look(3), jump(2), attack(2)
                 case ActionSpaceType.Extended:
                     return new int[] { 3, 3, 2, 2, 2 };     // + dash(2)
+                case ActionSpaceType.ExtendedBind:
+                    return new int[] { 3, 3, 2, 3, 2 };     // attack(2) becomes none/attack/bind(3)
                 default:
                     throw new System.ArgumentException($"Unknown action space type: {type}");
             }
         }
 
-        public static Action ArrayToAction(ActionResponse response, ActionSpaceType type)
+        public static Action ArrayToAction(int[] array, ActionSpaceType type)
         {
-            if (response?.action == null)
+            if (array == null)
             {
                 RLManager.StaticLogger?.LogError("[ActionManager] Invalid action response received");
                 return new Action();
             }
 
             int expectedSize = GetActionSpaceShape(type).Length;
-            if (response.action.Length != expectedSize)
+            if (array.Length != expectedSize)
             {
-                RLManager.StaticLogger?.LogError($"[ActionManager] Action array size mismatch. Expected {expectedSize}, got {response.action.Length}");
+                RLManager.StaticLogger?.LogError($"[ActionManager] Action array size mismatch. Expected {expectedSize}, got {array.Length}");
                 return new Action();
             }
 
             var action = new Action
             {
-                move = (MoveDirection)response.action[0],
-                look = (LookDirection)response.action[1],
-                jump = response.action[2] == 1,
-                attack = response.action[3] == 1
+                move = (MoveDirection)array[0],
+                look = (LookDirection)array[1],
+                jump = array[2] == 1,
+                attack = array[3] == 1
             };
 
-            if (type == ActionSpaceType.Extended)
+            if (type == ActionSpaceType.Extended || type == ActionSpaceType.ExtendedBind)
             {
-                action.dash = response.action[4] == 1;
+                action.dash = array[4] == 1;
+            }
+
+            if (type == ActionSpaceType.ExtendedBind)
+            {
+                action.bind = array[3] == 2;
             }
 
             return action;
@@ -110,6 +122,15 @@ namespace SilksongRL
                         (int)action.look,
                         action.jump ? 1 : 0,
                         action.attack ? 1 : 0,
+                        action.dash ? 1 : 0
+                    };
+                case ActionSpaceType.ExtendedBind:
+                    return new int[]
+                    {
+                        (int)action.move,
+                        (int)action.look,
+                        action.jump ? 1 : 0,
+                        action.bind ? 2 : action.attack ? 1 : 0,
                         action.dash ? 1 : 0
                     };
                 default:
@@ -144,12 +165,21 @@ namespace SilksongRL
             }
 
             // Extended keys
-            if (type == ActionSpaceType.Extended)
+            if (type == ActionSpaceType.Extended || type == ActionSpaceType.ExtendedBind)
             {
                 switch (keyName)
                 {
                     case "c":
                         return action.dash;
+                }
+            }
+
+            if (type == ActionSpaceType.ExtendedBind)
+            {
+                switch (keyName)
+                {
+                    case "a":
+                        return action.bind;
                 }
             }
 
@@ -181,58 +211,6 @@ namespace SilksongRL
                 return false;
             }
 
-            return true;
-        }
-    }
-
-    /* Debug still uses old input system, so we use the patch below
-    keeping this just in case it gets an update later
-
-    [HarmonyPatch(typeof(ButtonControl), "get_wasPressedThisFrame")]
-    public static class ButtonControlWasPressedPatch
-    {
-        public static bool Prefix(ButtonControl __instance, ref bool __result)
-        {
-            if (!RLManager.isAgentControlEnabled)
-                return true;
-
-            string keyName = __instance.name;
-
-            // Handle F5 key down for reset functionality
-            if (keyName == "f5")
-            {
-                if (RLManager.simulateF5Press)
-                {
-                    __result = true;
-                    return false;
-                }
-            }
-
-            return true;
-        }
-    }
-    */
-
-    // Patch over the legacy input system because that's what the
-    // Debug Mod uses
-    [HarmonyPatch(typeof(Input), "GetKeyDown", typeof(KeyCode))]
-    public static class GetKeyDownPatch
-    {
-        public static bool Prefix(KeyCode key, ref bool __result)
-        {
-            if (!RLManager.isAgentControlEnabled)
-                return true;
-
-            if (key == KeyCode.F5)
-            {
-                if (RLManager.simulateF5Press)
-                {
-                    __result = true;
-                    RLManager.simulateF5Press = false;
-                    return false;
-                }
-            }
-            
             return true;
         }
     }

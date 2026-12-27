@@ -36,6 +36,13 @@ class TelemetrySerializationTests
             throw new Exception("Reward components were omitted or Total was counted twice");
         if ((int)json["outcome"] != 0 || (string)json["outcome_reason"] != "hero_lethal_damage")
             throw new Exception("Outcome was not serialized");
+        // Decode the printed STEP with ParallelRLSocketServer.parse_step to check the Python side
+        byte[] step = SocketClient.EncodeStep(7, true, 0.5f, transition, new[] { 0.25f, 1f });
+        int length = BitConverter.ToInt32(step, 9);
+        if (BitConverter.ToInt32(step, 0) != 7 || step[4] != 1 || BitConverter.ToSingle(step, 5) != 0.5f ||
+            step.Length != 13 + length + 8 || BitConverter.ToSingle(step, 13 + length) != 0.25f)
+            throw new Exception("Step was not encoded as the trainer reads it");
+        Console.WriteLine("STEP " + Convert.ToBase64String(step));
         Console.WriteLine("PASS: actual mod DTOs serialize reward parameters, components, version and outcome reason");
     }
 }

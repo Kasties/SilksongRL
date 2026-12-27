@@ -30,6 +30,14 @@ class TrainingClockTests
         Check(UnityEngine.Time.timeScale == 0f, "Another timescale writer bypassed the pause");
         clock.Resume();
         Check(UnityEngine.Time.timeScale == 4f && !clock.Waiting, "Response did not resume simulation");
+        clock.FastForward();
+        Check(UnityEngine.Time.timeScale == 8f, "Entrance not fast-forwarded");
+        clock.Resume();
+        Check(UnityEngine.Time.timeScale == 4f, "Training speed not restored after the entrance");
+        clock.Pause();
+        clock.FastForward();
+        Check(UnityEngine.Time.timeScale == 0f, "Fast-forward broke the inference pause");
+        clock.Resume();
         clock.Start(8f); // starting twice must not replace the original settings
         clock.Pause();
         clock.Stop(); // also used for cancellation, disconnect and destruction

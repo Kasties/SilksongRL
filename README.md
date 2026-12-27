@@ -1,3 +1,7 @@
+
+
+
+
 # SilksongRL
 
 Reinforcement learning system for training AI agents to play Hollow Knight: Silksong boss encounters.
@@ -16,9 +20,19 @@ Reinforcement learning system for training AI agents to play Hollow Knight: Silk
 
 <img width="1920" height="1080" alt="THUMBNAIL" src="https://github.com/user-attachments/assets/5babba46-4ce9-4d57-9888-58e99de16125" />
 
-🔲 **Lace 2**
+✅ **Lace 2** (1.5x speed, middle of the fight at 3x)
+
+The agent sees a 100x100 grayscale capture of the arena plus 30 numbers on Hornet and Lace, including which attack Lace is in and how far into it she is. It trained for 78,800 episodes (5,127 PPO updates), got its first kill at episode 41,929, and finished winning about 40% of training fights. In evaluation it won 10 of 22.
+
+https://github.com/user-attachments/assets/6bda9ae9-b2cc-46db-bca0-40f3d2e86221
+
+<img width="2100" alt="Lace 2 training" src="media/Lace 2/lace2_training.png" />
+
+<img width="2100" alt="Lace 2 PPO updates" src="media/Lace 2/lace2_ppo_updates.png" />
 
 🔲 **Savage Beastfly**
+
+🔲 **Skarrsinger Karmelita**
 
 ## Overview
 
@@ -27,6 +41,7 @@ This project combines a Unity mod with a Python-based RL training pipeline to te
 **Components:**
 - **unity-mod/** - BepInEx mod that hooks into Silksong, captures game state, and executes agent actions
 - **python-client/** - Socket server that runs training for models and provides action predictions
+- **savestates/** - The savestates each encounter resets to
 
 ## Architecture
 
@@ -82,7 +97,13 @@ The Unity mod communicates with the Python socket server:
 
 ### Installing the mod
 
-   - Copy the built `SilksongRL.dll` and from `unity-mod/SilksongRL/bin/Debug/` (or `bin/Release/` if you built in Release configuration) to your game's `BepInEx/plugins/` directory (or the realease if you downloaded that instead)
+   - Copy the built `SilksongRL.dll` from `unity-mod/SilksongRL/bin/Debug/` (or `bin/Release/` if you built in Release configuration) into a folder of its own under your game's `BepInEx/plugins/` directory (or the release if you downloaded that instead)
+   - Copy the `savestates/` folder in next to the DLL. The mod looks for its savestates there:
+
+   ```
+   BepInEx/plugins/SilksongRL/SilksongRL.dll
+   BepInEx/plugins/SilksongRL/savestates/lace_1.json
+   ```
 
 
 ### Setting Up the Python Client
@@ -103,10 +124,17 @@ The Unity mod communicates with the Python socket server:
    pip install -r requirements.txt
    ```
 
-4. **Run the socket server:**
+4. **Tell it where the game is:** set `"game_dir"` in `server_config.json` to your Silksong install
+   directory, or pass `--game-dir`. (`Start-SilksongRL.ps1` does not need this.)
+
+5. **Start the server and the game:**
    ```bash
-   python launch.py
+   python launch.py --boss Lace_1
    ```
+   The launcher points the mod at the encounter you asked for, starts the training server and
+   launches the game in the right order. `python launch.py --dry-run` reports
+   what it found without starting anything, and `--no-game` runs just the server if you would rather
+   start the game yourself.
 
 ## Running the System
 
@@ -114,19 +142,22 @@ Please consult [HOW_TO_TRAIN.md](/HOW_TO_TRAIN.md)
 
 ## Faster and parallel training
 
-The launcher now supports a shared PPO collector and a combined observation/action
-protocol. Run `Start-SilksongRL.ps1 -Instances 1 -Speed 2 -AutoStart` for one game
-at up to 2x simulated time, or use `-Instances 2` after preparing two independent
-game profiles. The trainer batches inference, keeps separate trajectories, pauses
+On Windows, `Start-SilksongRL.ps1` builds on the trainer above: it installs the built mod and
+its savestates, gives every game its own folder and save data, and starts the server.
+
+```powershell
+.\Start-SilksongRL.ps1 -Instances 2 -Speed 2 -AutoStart -Boss Lace_1
+```
+
+All games train one model. The trainer batches inference, keeps separate trajectories, pauses
 the simulation while waiting for Python, and reports transitions/second in the
 server log and TensorBoard. Start with one worker and speed 1.5, then increase speed only
 after confirming that the fight and savestate reload are stable.
 
-`-AutoStart` goes from the main menu straight into the fight: it continues the last
-played save slot, loads the last DebugMod savestate saved in the boss arena, and
-starts the agent. Choose others with `-SaveSlot` (1-4) and `-Savestate`
-(page * 10 + slot), or under `[AutoStart]` in `silksongrl.cfg`. Only Lace 1's arena is
-known so far; other bosses need the savestate to be given.
+`-AutoStart` goes from the main menu straight into the fight, without opening a save file.
+`-Boss` picks the encounter for this launch; without it, `TargetBoss` in `silksongrl.cfg` does.
+`-Savestate` picks one of your DebugMod savestates (page * 10 + slot); see
+[HOW_TO_TRAIN.md](/HOW_TO_TRAIN.md#savestates) for what is used otherwise.
 
 Each worker receives its own Unity/DebugMod data directory from the launcher so
 parallel games do not share savestates.
@@ -143,25 +174,23 @@ Training metrics are kept locally and viewed with TensorBoard; see
 
 ## Future plans
 
-- **Screen Capture overhaul**: Currently, visual observations are captured from the entire screen. This includes UI. I'm sure there's a way to have it ignore the UI entirely. This would be very beneficial, as we can keep Debug UI on and also don't have to worry about whether we're capturing Hornet's masks or anything else.
-
-- **Ping meter**: Just a small (toggleable?) counter on some corner of the screen. Would be helpful to understand the performance on different machines and different TimeScales.
-
-- **Action visualization**: Either with a simple custon keyviz-like visualizer or something that looks like NN nodes with the selected actions flashing (Honestly, not sure if this will look too great because of just how often actions are taken but we'll see).
-
 - **Savage Beastfly overhaul**: Savage Beastfly has summons but those are not explicitly accounted for by either the state or reward definition. For the state this may be fine as the agent can still see them through the visual component, but reward should definitely be given on hitting/killing them.
-
-- **Link in game name to "real" name**: Bosses have an in game name that is usually not the same as the one people might be familiar with. For instance, Savage Beatsfly's name in the code is Bone Flyer Giant. It may be a good idea to link the in game name to the expected name and only show that to people so they don't get confused.
 
 - **Configurable key bindings**: The agent plays by pressing buttons. Many people do not use the default bindings so if they want to use this they'd have to change them to the default and then back so they can play. Either the key bindings should be manually configurable by the player in silksongrl.cfg or, even better, it should automatically detect the user's keybinds and use those. 
 
-- **Untie reward saving from checkpoints**: The rewards a model gets during training (and episode count, times trained count etc.) are saved within the checkpoint itself. I honestly don't remember *why* I did it like that, maybe I wanted to keep things more compact. At any rate, that seems silly to me right now. A separate json to store and load this info would probably be better (?) and would also mean that the monstrosity that is the load function override can be removed.
+- **Frame stacking**: The visual observation is a single frame, so the agent sees where things are but not where they're going. The vector part covers the velocities of Hornet and the boss (and, for Lace 2, which attack she's in and how far into it she is), which may well be enough. Karmelita tries the other way round: the last 4 frames, stacked on the server per game, and no vector at all. Any encounter can stack frames by setting `VISUAL_FRAMES`, but it multiplies the memory the images take up.
 
-- **Named checkpoints**: Probably should have the actual checkpoint zip have a name rather than simply being called checkpoint. (Lace1.zip, Lace2.zip etc.)
+- **More bosses**: Adding new bosses is always on the menu. Check out [this PR](https://github.com/jimmie-jams/SilksongRL/pull/2) to get an idea of how it's done. The general idea is you simply need to implement the IBossEncounter interface for another boss. To work out a boss's attacks, set `LogBossStates = true` in silksongrl.cfg and play the fight: every state change of the boss's FSMs gets logged (see [HOW_TO_TRAIN.md](/HOW_TO_TRAIN.md)).
 
-- **More bosses**: Adding new bosses is always on the menu. Check out [this PR](https://github.com/jimmie-jams/SilksongRL/pull/2) to get an idea of how it's done. The general idea is you simply need to implement the IBossEncounter interface for another boss.
+https://github.com/user-attachments/assets/39eb45a9-f014-4208-b1e8-4e6b6bec5326
+
+
 
 - **More algorithms**: Not too high priority for now, but trying out more RL algorithms would be cool.
+
+## Credits
+
+The bind icon in the action overlay: <a href="https://www.flaticon.com/free-icons/spool-of-thread" title="spool of thread icons">Spool of thread icons created by edt.im - Flaticon</a>
 
 
 

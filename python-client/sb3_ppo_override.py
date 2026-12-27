@@ -1,39 +1,143 @@
-import os
-import training_tracking
+from typing import List, Any, Optional, Tuple
+
 import numpy as np
 import torch
 from stable_baselines3 import PPO
-import matplotlib.pyplot as plt
-from typing import List, Any, Optional
+from stable_baselines3.common.buffers import DictRolloutBuffer
+from stable_baselines3.common.distributions import MultiCategoricalDistribution
 from stable_baselines3.common.save_util import load_from_zip_file
+from stable_baselines3.common.type_aliases import DictRolloutBufferSamples
 
 
+class DeviceDictRolloutBuffer(DictRolloutBuffer):
+    """
+    Moves the whole rollout to the policy's device once and slices minibatches there. SB3 gathers
+    every minibatch in RAM and copies it over, which was nearly all of an update's time.
+    """
+
+    FIELDS = ("actions", "values", "log_probs", "advantages", "returns")
+
+    def get(self, batch_size: Optional[int] = None):
+        if not self.generator_ready:
+            # Flattened as SB3 does. The observations move over for good. The rest stay arrays as
+            # well, since train() reads values and returns once it is done.
+            self.observations = {key: torch.as_tensor(self.swap_and_flatten(obs), device=self.device)
+                                 for key, obs in self.observations.items()}
+            for name in self.FIELDS:
+                setattr(self, name, self.swap_and_flatten(getattr(self, name)))
+            # Actions cast to float32, as SB3 does per minibatch
+            self.on_device = {name: torch.as_tensor(getattr(self, name).astype(np.float32, copy=False), device=self.device)
+                              for name in self.FIELDS}
+            self.generator_ready = True
+        yield from super().get(batch_size)
+
+    def _get_samples(self, batch_inds: np.ndarray, env: Any = None) -> DictRolloutBufferSamples:
+        batch_inds = torch.as_tensor(batch_inds, device=self.device)
+        fields = self.on_device
+        return DictRolloutBufferSamples(
+            observations={key: obs[batch_inds] for key, obs in self.observations.items()},
+            actions=fields["actions"][batch_inds],
+            old_values=fields["values"][batch_inds].flatten(),
+            old_log_prob=fields["log_probs"][batch_inds].flatten(),
+            advantages=fields["advantages"][batch_inds].flatten(),
+            returns=fields["returns"][batch_inds].flatten(),
+        )
+
+
+class _CudaActGraph:
+    """
+    Captures the policy's batch-1 forward pass (features -> action_logits, value) into a single
+    CUDA Graph so act() submits one GPU graph replay instead of dozens of small kernels.
+    Action sampling runs on CPU from the tiny logits vector. Because Adam updates policy weights
+    in-place, the captured graph stays valid across PPO updates without recapture.
+    """
+
+    def __init__(self, policy: Any, sample_obs: Any) -> None:
+        self.policy = policy
+        self.is_dict = isinstance(sample_obs, dict)
+        device = policy.device
+
+        if self.is_dict:
+            self.cpu_obs = {
+                k: torch.empty((1,) + np.asarray(v).shape, dtype=torch.float32, pin_memory=True)
+                for k, v in sample_obs.items()
+            }
+            self.static_obs: Any = {
+                k: torch.empty_like(t, device=device) for k, t in self.cpu_obs.items()
+            }
+        else:
+            arr = np.asarray(sample_obs, dtype=np.float32)
+            self.cpu_obs = torch.empty((1,) + arr.shape, dtype=torch.float32, pin_memory=True)
+            self.static_obs = torch.empty_like(self.cpu_obs, device=device)
+
+        policy.set_training_mode(False)
+        self._copy_in(sample_obs)
+
+        # Warm up on a side stream so cuDNN/cuBLAS initialize workspaces outside capture
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream), torch.no_grad():
+            for _ in range(3):
+                self._forward()
+        torch.cuda.current_stream(device).wait_stream(stream)
+        torch.cuda.synchronize(device)
+
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph), torch.no_grad():
+            self.static_logits, self.static_value = self._forward()
+
+    def _copy_in(self, obs: Any) -> None:
+        if self.is_dict:
+            for k, v in obs.items():
+                self.cpu_obs[k].copy_(torch.as_tensor(v, dtype=torch.float32).unsqueeze(0))
+                self.static_obs[k].copy_(self.cpu_obs[k], non_blocking=True)
+        else:
+            self.cpu_obs.copy_(torch.as_tensor(obs, dtype=torch.float32).unsqueeze(0))
+            self.static_obs.copy_(self.cpu_obs, non_blocking=True)
+
+    def _forward(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        features = self.policy.extract_features(self.static_obs)
+        if self.policy.share_features_extractor:
+            latent_pi, latent_vf = self.policy.mlp_extractor(features)
+        else:
+            pi_features, vf_features = features
+            latent_pi = self.policy.mlp_extractor.forward_actor(pi_features)
+            latent_vf = self.policy.mlp_extractor.forward_critic(vf_features)
+        return self.policy.action_net(latent_pi), self.policy.value_net(latent_vf)
+
+    def act(self, obs: Any) -> Tuple[np.ndarray, float, float]:
+        with torch.no_grad():
+            self._copy_in(obs)
+            self.graph.replay()
+            logits = self.static_logits.cpu()
+            value = self.static_value.item()
+            dist = self.policy.action_dist.proba_distribution(action_logits=logits)
+            action = dist.sample()
+            log_prob = dist.log_prob(action)
+        return action.numpy()[0], value, log_prob.item()
 
 
 class CustomPPO(PPO):
-    # Need to define times_trained, episodes_completed, episode_rewards, and save_freq here
+    # Need to define times_trained, episodes_completed and episode_rewards here
     # even though they could just be kept as defaut at 0 because otherwise we cannot load
     # them into the model after loading from a checkpoint
     def __init__(
         self,
         *args: Any,
         boss_name: Optional[str] = None,
-        save_freq: int = 50,
         times_trained: int = 0,
         episodes_completed: int = 0,
-        episode_rewards: List[float] = [],
+        episode_rewards: Optional[List[float]] = None,
         **kwargs: Any
     ) -> None:
         super().__init__(*args, **kwargs)
 
-        self.last_done = False
         self.times_trained = times_trained
         self.boss_name = boss_name
-        self.save_freq = save_freq
         self.episodes_completed = episodes_completed
 
-        self.episode_rewards: List[float] = episode_rewards
-        self.current_episode_reward = 0.0
+        self.episode_rewards: List[float] = episode_rewards if episode_rewards is not None else []
+        self._act_graph: Optional[_CudaActGraph] = None
 
         # Initilalize logger or SB3 complains
         if not hasattr(self, '_logger') or self._logger is None:
@@ -63,7 +167,6 @@ class CustomPPO(PPO):
         data, params, pytorch_variables = load_from_zip_file(path, device=device)
 
         boss_name = data.get("boss_name", None)
-        save_freq = data.get("save_freq", 50)
         times_trained = data.get("times_trained", 0)
         episodes_completed = data.get("episodes_completed", 0)
         episode_rewards = data.get("episode_rewards", [])
@@ -73,7 +176,6 @@ class CustomPPO(PPO):
             env=None,
             device=device,
             boss_name=boss_name,
-            save_freq=save_freq,
             times_trained=times_trained,
             episodes_completed=episodes_completed,
             episode_rewards=episode_rewards,
@@ -88,129 +190,13 @@ class CustomPPO(PPO):
 
         return model
 
+    def _excluded_save_params(self) -> List[str]:
+        return super()._excluded_save_params() + ["_act_graph"]
 
-    def start_new_rollout(self) -> None:
-        self.rollout_buffer.reset()
-
-
-    def _boss_directory(self) -> str:
-        boss_dir = self.boss_name
-        return os.path.join("models", boss_dir)
-   
-
-    def plot_rewards(self, save_dir: str) -> None:
-        """Generate and save a plot of episode rewards."""
-
-        if len(self.episode_rewards) == 0:
-            raise ValueError(f"No rewards to plot for {self.boss_name}")
-        
-        plt.figure(figsize=(12, 6))
-
-        rewards = np.asarray(self.episode_rewards, dtype=np.float32)
-        episodes = list(range(1, len(self.episode_rewards) + 1))
-        
-        plt.plot(episodes, rewards, alpha=0.3, label='Episode Rewards', color='blue')
-        
-        window = self.save_freq // 2
-        moving_avg = np.convolve(rewards, np.ones(window)/window, mode='valid')
-        ma_start = window
-        ma_episodes = list(range(ma_start, ma_start + len(moving_avg)))
-        plt.plot(ma_episodes, moving_avg, label=f'{window}-Episode Moving Average Rewards', 
-                color='red', linewidth=2)
-        
-        plt.xlabel('Episode')
-        plt.ylabel('Total Reward')
-        plt.title(f'Training Progress - {self.boss_name}')
-        plt.legend()
-        plt.grid(True, alpha=0.3)
-        
-        plot_path = os.path.join(save_dir, 'training_rewards.png')
-        plt.savefig(plot_path, dpi=150, bbox_inches='tight')
-        plt.close()
-
-
-    def _obs_to_tensor(self, obs: Any) -> torch.Tensor:
-        """Convert observation (flat array or dict) to tensor for policy."""
-        if isinstance(obs, dict):
-            # Dict observation - convert each part
-            return {k: torch.as_tensor(v).float().unsqueeze(0).to(self.device) for k, v in obs.items()}
-        else:
-            # Flat array observation
-            if not isinstance(obs, np.ndarray):
-                obs = np.array(obs, dtype=np.float32)
-            return torch.as_tensor(obs).float().unsqueeze(0).to(self.device)
-
-    def store_transition(
-        self,
-        obs: Any,  # Can be List[float] or Dict[str, np.ndarray]
-        action: List[int],
-        reward: float,
-        next_obs: Any,
-        done: bool
-    ) -> None:
-        """Store a transition in the rollout buffer."""
-        # Convert to numpy if flat list
-        if isinstance(obs, list):
-            obs = np.array(obs, dtype=np.float32)
-        if isinstance(next_obs, list):
-            next_obs = np.array(next_obs, dtype=np.float32)
-        action = np.array(action, dtype=np.int32)
-        
-        self.current_episode_reward += reward
-        if done:
-
-            self.episodes_completed += 1
-            self.episode_rewards.append(self.current_episode_reward)
-            self.current_episode_reward = 0.0
-            
-            if self.save_freq and self.episodes_completed % self.save_freq == 0:
-                save_dir = self._boss_directory()
-                os.makedirs(save_dir, exist_ok=True)
-                save_path = os.path.join(save_dir, "checkpoint")
-                self.save(save_path)
-                # self.plot_rewards(save_dir)
-                print(f"Checkpoint saved after {self.episodes_completed} episodes")
-        
-        obs_t = self._obs_to_tensor(obs)
-        action_t = torch.as_tensor(action).unsqueeze(0).to(self.device)
-
-        with torch.no_grad():
-            dist = self.policy.get_distribution(obs_t)
-            value = self.policy.predict_values(obs_t)
-            log_prob = dist.log_prob(action_t)
-            if log_prob.dim() > 1:
-                log_prob = log_prob.sum(-1)
-
-        self.rollout_buffer.add(
-            obs=obs,
-            action=action,
-            reward=reward,
-            episode_start=self.last_done,
-            value=value.squeeze(),
-            log_prob=log_prob.squeeze(),
-        )
-        
-        self.last_done = done
-        
-        if self.rollout_buffer.pos >= self.n_steps:
-            self.finish_rollout_and_train(next_obs)
-
-
-    def finish_rollout_and_train(self, next_obs: Any) -> None:
-        """Finish a rollout and train the model."""
-        with torch.no_grad():
-            next_obs_t = self._obs_to_tensor(next_obs)
-            last_values = self.policy.predict_values(next_obs_t)
-
-        self.rollout_buffer.compute_returns_and_advantage(
-            last_values=last_values, dones=np.array([self.last_done])
-        )
-
-        self.train()
-        self.rollout_buffer.reset()
-        self.times_trained += 1
-  
-        if training_tracking.tracker:
-            training_tracking.tracker.training(self.times_trained, self.logger.name_to_value)
-        
-
+    def act_on_graph(self, obs: Any) -> Optional[Tuple[np.ndarray, float, float]]:
+        """An action for one observation with its value and log-probability, or None without a GPU."""
+        if self.device.type != "cuda" or not isinstance(self.policy.action_dist, MultiCategoricalDistribution):
+            return None
+        if self._act_graph is None:
+            self._act_graph = _CudaActGraph(self.policy, obs)
+        return self._act_graph.act(obs)

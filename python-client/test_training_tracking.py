@@ -96,33 +96,20 @@ class TrackingTests(unittest.TestCase):
             self.assertEqual(records[2]['episode/win_rate_100'], 0.5)
             self.assertEqual(records[2]['episode/known_outcomes_100'], 2)
 
-    def test_rollout_boundary_does_not_complete_episode(self):
-        from rl_core import DummyEnv
-        from sb3_ppo_override import CustomPPO
-        model = CustomPPO('MlpPolicy', DummyEnv(10, [2]), n_steps=2, batch_size=2,
-                          n_epochs=1, save_freq=0, episode_rewards=[], device='cpu')
-        self.addCleanup(model.logger.close)
-        obs = np.zeros(10, dtype=np.float32)
-        model.store_transition(obs, [0], 1, obs, False)
-        model.store_transition(obs, [0], 2, obs, False)
-        self.assertEqual(model.episodes_completed, 0)
-        self.assertEqual(model.current_episode_reward, 3)
-        model.store_transition(obs, [0], 4, obs, True)
-        self.assertEqual(model.episodes_completed, 1)
-        self.assertEqual(model.episode_rewards, [7])
-
-    def test_terminal_rollout_disables_bootstrap(self):
-        from rl_core import DummyEnv
-        from sb3_ppo_override import CustomPPO
-        model = CustomPPO('MlpPolicy', DummyEnv(10, [2]), n_steps=2, batch_size=2,
-                          n_epochs=1, save_freq=0, episode_rewards=[], device='cpu')
-        self.addCleanup(model.logger.close)
-        obs = np.zeros(10, dtype=np.float32)
-        with patch.object(model.rollout_buffer, 'compute_returns_and_advantage',
-                          wraps=model.rollout_buffer.compute_returns_and_advantage) as compute:
-            model.store_transition(obs, [0], 1, obs, False)
-            model.store_transition(obs, [0], 2, obs, True)
-            self.assertTrue(compute.call_args.kwargs['dones'][0])
+    def test_replay_uses_the_latest_frame_and_hp_comes_from_the_critic_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tracker = TrainingTracker({'tensorboard': False, 'directory': directory,
+                'video': {'enabled': True, 'every_n_steps': 1}}, {'outcome_version': 2})
+            state = np.zeros(12); state[4], state[9] = 0.5, 0.25
+            tracker.transition(1, False, {'visual': np.stack([np.zeros((8, 8)), np.ones((8, 8))]),
+                                          'vector': np.zeros(3), 'state': state})
+            self.assertEqual(tracker.environments[0].frames[0].max(), 255)
+            tracker.transition(1, False, {'visual': np.eye(2)[None], 'vector': np.zeros(3), 'state': state})
+            self.assertEqual(tracker.environments[0].frames[1].tolist(), [[0, 255], [255, 0]])  # upright
+            tracker.transition(1, True, {'vector': np.zeros(3), 'state': state}, outcome=0)
+            tracker.close()
+            record = json.loads((tracker.directory / 'metrics.jsonl').read_text())
+            self.assertEqual((record['episode/final_hero_hp_fraction'], record['episode/final_boss_hp_fraction']), (0.5, 0.25))
 
 
 if __name__ == '__main__':

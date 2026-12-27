@@ -7,13 +7,18 @@ Unity state is advanced while a worker waits at the rollout barrier.
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import shutil
 import time
 
 import numpy as np
 import torch
-from stable_baselines3.common.buffers import DictRolloutBuffer, RolloutBuffer
+from stable_baselines3.common.buffers import RolloutBuffer
 
+from sb3_ppo_override import DeviceDictRolloutBuffer
 import training_tracking
+
+# A copy of the checkpoint is kept each time this many more fights are done
+KEEP_EVERY = 1000
 
 
 def stack_observations(observations):
@@ -41,7 +46,7 @@ class ParallelCollector:
         model.n_envs = num_envs
         model.n_steps = self.steps_per_env
         model.batch_size = min(model.batch_size, self.steps_per_env * num_envs)
-        buffer_type = DictRolloutBuffer if hasattr(model.observation_space, 'spaces') else RolloutBuffer
+        buffer_type = DeviceDictRolloutBuffer if hasattr(model.observation_space, 'spaces') else RolloutBuffer
         model.rollout_buffer = buffer_type(self.steps_per_env, model.observation_space,
             model.action_space, device=model.device, gamma=model.gamma,
             gae_lambda=model.gae_lambda, n_envs=num_envs)
@@ -51,6 +56,7 @@ class ParallelCollector:
         self.pending = {}
         self.last_observations = {}
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path else None
+        self.kept = model.episodes_completed // KEEP_EVERY
         self.started = time.monotonic()
         self.transitions = 0
         self.simulated_seconds = 0.0
@@ -66,12 +72,17 @@ class ParallelCollector:
             raise ValueError('Worker already has an action or is waiting for an update')
         started = time.monotonic()
         self.model.policy.set_training_mode(False)
-        obs_tensor, _ = self.model.policy.obs_to_tensor(stack_observations(list(requests.values())))
-        with torch.no_grad():
-            actions, values, log_probs = self.model.policy(obs_tensor, deterministic=False)
-        actions = actions.cpu().numpy()
-        values = values.cpu().numpy().reshape(-1)
-        log_probs = log_probs.cpu().numpy().reshape(-1)
+        # On a GPU each worker replays the captured network instead.
+        replayed = [self.model.act_on_graph(obs) for obs in requests.values()]
+        if None not in replayed:
+            actions, values, log_probs = zip(*replayed)
+        else:
+            obs_tensor, _ = self.model.policy.obs_to_tensor(stack_observations(list(requests.values())))
+            with torch.no_grad():
+                actions, values, log_probs = self.model.policy(obs_tensor, deterministic=False)
+            actions = actions.cpu().numpy()
+            values = values.cpu().numpy().reshape(-1)
+            log_probs = log_probs.cpu().numpy().reshape(-1)
         self.inference_seconds += time.monotonic() - started
         self.inference_batches += 1
         self.inference_items += len(ids)
@@ -189,3 +200,8 @@ class ParallelCollector:
             temporary = self.checkpoint_path.with_name(self.checkpoint_path.stem + '.pending.zip')
             self.model.save(str(temporary))
             os.replace(temporary, self.checkpoint_path)
+            episodes = self.model.episodes_completed
+            if episodes // KEEP_EVERY > self.kept:
+                self.kept = episodes // KEEP_EVERY
+                shutil.copyfile(self.checkpoint_path,
+                    self.checkpoint_path.with_name(f'{self.checkpoint_path.stem}_{episodes}.zip'))

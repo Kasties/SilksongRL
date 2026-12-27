@@ -1,83 +1,430 @@
-import asyncio
+"""Entry point: start the training server and the game.
+
+On Windows, Start-SilksongRL.ps1 is the usual way in: it also builds the mod and gives every
+game its own folder. This one starts the installed game as it is, and is the way in on Linux.
+
+    python launch.py                 # server + game
+    python launch.py --boss Lace_2   # ...training on Lace 2
+    python launch.py --games 2       # two games, one server
+    python launch.py --no-game       # server only, start the game yourself
+    python launch.py --dry-run       # report what it would do and exit
+    python launch.py --check-proton  # verify Proton works, without starting the game
+
+The mod connects out to us and only retries a few times, so the server runs on a background thread
+and we wait for it to bind before launching the game.
+"""
+
 import argparse
+import asyncio
 import json
 import os
 import sys
+import threading
+import time
+from pathlib import Path
+from typing import List, Optional
+
+import game as game_module
+from mod_config import ENCOUNTER_CHOICES, ModConfig, normalize_encounter
+
+# Per-game files: each game's log, and under Proton the Wine prefix of games 2 and up
+INSTANCES_DIR = Path(__file__).resolve().parent / "instances"
+
+# First line RLManager.Awake logs
+MOD_LOADED_LINE = "SilksongRL Mod loaded"
+
+# Makes the mod boot straight into training (AutoStart.Argument). Passed to the games we start
+# rather than set in the mod's config, so a game started from Steam still gets the menus.
+AUTOSTART_ARG = "-silksongrl-autostart"
 
 DEFAULT_CONFIG = {
-    "transport": "socket_sync",  # "socket_sync", "socket_async"
     "host": "localhost",
     "port": 8000,
+    "game_dir": None,            # needed to start games; or pass --game-dir
+    "autostart": True,           # skip the menus and start training straight from the savestate
 }
 
 
 def load_config(path: str = "server_config.json"):
+    """Settings from server_config.json."""
+    merged = DEFAULT_CONFIG.copy()
     if not os.path.exists(path):
-        print(f"[Launcher] Config not found at {path}, using defaults.")
-        return DEFAULT_CONFIG
+        print(f"[Launcher] {path} not found, using defaults.")
+        return merged
     with open(path, "r", encoding="utf-8") as f:
         try:
-            cfg = json.load(f)
+            merged.update(json.load(f))
         except json.JSONDecodeError as e:
-            print(f"[Launcher] Failed to parse config: {e}. Using defaults.")
-            return DEFAULT_CONFIG
-    merged = DEFAULT_CONFIG.copy()
-    merged.update(cfg)
+            print(f"[Launcher] Failed to parse {path}: {e}. Using defaults.")
     return merged
 
 
-def run_socket_sync(host: str, port: int):
-    from socket_server import RLSocketServer
+class TrainingServer:
+    """The shared trainer. run() blocks; stop() may be called from another thread."""
 
-    print(f"[Launcher] Starting sync socket server on {host}:{port}")
-    server = RLSocketServer(host=host, port=port)
-    server.start()
+    def __init__(self, cfg, host: str, port: int, games: int):
+        import training_tracking
+        from socket_server_parallel import ParallelRLSocketServer
+
+        training_tracking.configure(cfg.get("tracking", {}))
+        settings = cfg.get("parallel", {})
+        self.server = ParallelRLSocketServer(
+            host, port, num_envs=games,
+            rollout_steps=int(settings.get("rollout_steps", 2048)),
+            inference_batch_ms=float(settings.get("inference_batch_ms", 1)),
+            torch_threads=int(settings.get("torch_threads", 1)),
+            device=settings.get("device", "auto"))
+        self.listening = threading.Event()
+        self.loop = self.task = None
+
+    def run(self):
+        async def serve():
+            self.loop, self.task = asyncio.get_running_loop(), asyncio.current_task()
+            await self.server.start(on_listening=self.listening.set)
+
+        try:
+            asyncio.run(serve())
+        except asyncio.CancelledError:
+            pass
+
+    def wait_until_listening(self, thread, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while not self.listening.wait(timeout=0.2):
+            if not thread.is_alive() or time.monotonic() > deadline:
+                return False
+        return True
+
+    def stop(self):
+        if self.loop and not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(self.task.cancel)
 
 
-def run_socket_async(host: str, port: int):
-    from socket_server_async import AsyncRLSocketServer
+def apply_mod_config(install, boss, port, eval_mode, step_interval, game_speed):
+    """Push launcher options into the mod's config."""
+    # Always written: the port so the mod dials the one the server is on, EvalMode so an --eval
+    # launch does not carry over into the next one.
+    values = {("Connection", "Port"): str(port),
+              ("Training", "EvalMode"): "true" if eval_mode else "false"}
+    if boss is not None:
+        values[("Training", "TargetBoss")] = boss
+    if step_interval is not None:
+        values[("Training", "StepInterval")] = str(step_interval)
+    if game_speed is not None:
+        values[("Training", "Speed")] = str(game_speed)
 
-    print(f"[Launcher] Starting async socket server on {host}:{port}")
-    server = AsyncRLSocketServer(host=host, port=port)
-    asyncio.run(server.start())
+    if not values:
+        return True
+
+    config = ModConfig(install.plugin_config)
+    changed = config.set_values(values)
+    for (section, key), value in sorted(changed.items()):
+        print(f"[Launcher] Set {section}.{key} = {value}")
+    if not changed:
+        print("[Launcher] Mod config already matched the requested settings")
+    return True
+
+
+def report(install, host, port, autostart):
+    print(f"[Launcher] Game:      {install.describe()}")
+    print(f"[Launcher] BepInEx:   {'found' if install.has_bepinex else 'NOT FOUND'}")
+    plugin = install.installed_plugin
+    print(f"[Launcher] Mod:       {plugin if plugin else 'SilksongRL.dll NOT FOUND in BepInEx/plugins'}")
+    if plugin is not None:
+        savestates = plugin.parent / "savestates"
+        found = sorted(p.name for p in savestates.glob("*.json")) if savestates.is_dir() else []
+        print(f"[Launcher] Savestates: {', '.join(found) if found else 'none found next to the plugin'}")
+    boss = ModConfig(install.plugin_config).read("Training", "TargetBoss")
+    print(f"[Launcher] Encounter: {boss if boss else 'not set (mod will use its default)'}")
+    print(f"[Launcher] Server:    {host}:{port}")
+    print(f"[Launcher] Autostart: {'on' if autostart else 'off (load a save and press P)'}")
+
+
+def warn_about_setup(install, autostart):
+    # Autostart never reads or writes a save file, so only manual runs care where saves are.
+    if not autostart and game_module.steam_is_running() is False:
+        print("[Launcher] WARNING: Steam does not appear to be running. Silksong finds your saves "
+              "through your Steam account id, so without a Steam session it will not show them and "
+              "may create a new save file instead. Start Steam first if you want your usual saves.")
+    if not install.has_bepinex:
+        print("[Launcher] WARNING: no BepInEx/core in the game directory - the mod will not load.")
+    plugin = install.installed_plugin
+    if plugin is None:
+        print("[Launcher] WARNING: SilksongRL.dll is not in BepInEx/plugins - the mod will not load.")
+        return
+    savestates = plugin.parent / "savestates"
+    if not savestates.is_dir() or not any(savestates.glob("*.json")):
+        print(f"[Launcher] WARNING: no savestates found in {savestates}. "
+              "Training will refuse to start without one.")
+
+
+def game_log(game: int) -> Path:
+    return INSTANCES_DIR / str(game) / "game.log"
+
+
+def game_prefixes(install, mode: str, games: int, compat_data_path: Optional[str]) -> List[Optional[Path]]:
+    """
+    Wine prefix for each game, None when there are no prefixes (Windows). Game 1 uses the usual
+    one, every other game its own copy of it: Proton only starts a game once everything else
+    running in its prefix has exited.
+    """
+    if mode != "proton":
+        return [None] * games
+    if compat_data_path:
+        first = Path(compat_data_path).expanduser()
+    else:
+        steam_root = game_module.steam_root_for(install.game_dir)
+        if steam_root is None:
+            raise game_module.GameNotFound(
+                f"Could not find the Steam root above {install.game_dir}, which is needed to "
+                "locate Proton. Use --no-game and start the game yourself.")
+        first = game_module.default_compat_data_path(steam_root)
+    return [first] + [INSTANCES_DIR / str(n) / "prefix" for n in range(2, games + 1)]
+
+
+def create_missing_prefixes(prefixes: List[Path]) -> bool:
+    """Copy the first game's prefix for every other game that has none yet. False on failure."""
+    source = prefixes[0]
+    missing = [(n, p) for n, p in enumerate(prefixes, 1) if n > 1 and not p.is_dir()]
+    if not missing:
+        return True
+    if not (source / "pfx").is_dir():
+        print(f"[Launcher] {source} has no Wine prefix to copy. Start the game through Steam once first.")
+        return False
+    # A copy taken while a game runs in the prefix can catch Wine halfway through writing its files
+    if game_module.silksong_is_running():
+        print(f"[Launcher] Close Silksong first. Game(s) {', '.join(str(n) for n, _ in missing)} "
+              f"need a copy of {source}, and it is only copied while no game is running.")
+        return False
+    for n, dest in missing:
+        print(f"[Launcher] Game {n}: copying {source} to {dest} (first time only)...")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            game_module.copy_prefix(source, dest)
+        except OSError as e:
+            print(f"[Launcher] Could not copy the prefix: {e}")
+            return False
+    return True
+
+
+def wait_for_mod(game: int, process, log_file: Path, needs_proton: bool, timeout: float = 90.0) -> bool:
+    """
+    Watch the game's own log for the mod's first line. A game that starts unmodded looks exactly
+    like one that started correctly, so check rather than assume.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        # Log first: the game may have loaded the mod and exited since the last look
+        try:
+            if MOD_LOADED_LINE in log_file.read_text(encoding="utf-8", errors="replace"):
+                print(f"[Launcher] Game {game}: the mod has loaded.")
+                return True
+        except OSError:
+            pass
+        if not process.is_running:
+            print(f"[Launcher] Game {game} exited before the mod loaded. If it reappears a moment "
+                  "later, it relaunched itself through Steam - check that steam_appid.txt exists "
+                  "in the game folder.")
+            return False
+        time.sleep(2.0)
+
+    print(f"[Launcher] WARNING: game {game} has not logged the mod loading in {timeout:.0f}s "
+          f"({log_file}), so it looks like it is running unmodded.")
+    if needs_proton:
+        print('[Launcher]          On Proton this is usually the winhttp override. We set '
+              'WINEDLLOVERRIDES="winhttp=n,b" ourselves, so if it is still failing, check that '
+              "BepInEx works when you launch through Steam.")
+    return False
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Silksong PPO trainer')
-    parser.add_argument('--config', default='server_config.json')
-    parser.add_argument('--transport', choices=['socket_sync', 'socket_async', 'socket_parallel'])
-    parser.add_argument('--num-envs', type=int)
-    parser.add_argument('--port', type=int)
+    parser = argparse.ArgumentParser(
+        prog="launch.py",
+        description="Start the SilksongRL training server and the game.",
+    )
+    parser.add_argument("--boss", "--encounter", dest="boss", metavar="NAME",
+                        help=f"Encounter to train on ({', '.join(ENCOUNTER_CHOICES)}). "
+                             "Written to the mod's config before launching.")
+    parser.add_argument("--eval", dest="eval_mode", action="store_true",
+                        help="Run the mod in evaluation mode (inference only, no training) for this "
+                             "launch. Without it, the mod trains.")
+    parser.add_argument("--step-interval", type=float, metavar="SECONDS",
+                        help="Seconds between RL steps (mod's StepInterval).")
+    parser.add_argument("--game-speed", type=float, metavar="X",
+                        help="Game speed once the agent takes control, e.g. 2 for double (1-8, mod's Speed).")
+    parser.add_argument("--host", help="Address to bind the server to.")
+    parser.add_argument("--port", type=int, help="Port to bind the server to. Also set on the mod.")
+    parser.add_argument("--launch-mode", choices=("auto", "proton", "direct"), default="auto",
+                        help="How to start the game. 'proton' invokes Proton, 'direct' runs the "
+                             "executable. Defaults to whichever suits the install.")
+    parser.add_argument("--proton", metavar="PATH",
+                        help="Proton build to use. Defaults to the one that created the prefix.")
+    parser.add_argument("--compat-data-path", metavar="PATH",
+                        help="Wine prefix for game 1 under Proton. Defaults to the prefix Steam "
+                             "uses. Games 2 and up run in copies of it (see --games).")
+    parser.add_argument("--game-dir", metavar="PATH", help="Silksong install directory. Overrides server_config.json.")
+    parser.add_argument("--games", "--num-envs", dest="games", type=int, metavar="N",
+                        help="Number of games to start, all training the one model. Defaults to 1, or with "
+                             "--no-game to parallel.num_envs in server_config.json. Under "
+                             "Proton each game after the first runs in its own copy of the Wine "
+                             "prefix, made under instances/ the first time.")
+    parser.add_argument("--check-proton", action="store_true",
+                        help="Verify the Proton chain works (runs cmd.exe, not the game) and exit.")
+    parser.add_argument("--no-game", action="store_true",
+                        help="Only run the server; start the game yourself.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Report what would happen, then exit without starting anything.")
     args = parser.parse_args()
-    cfg = load_config(args.config)
-    import training_tracking
-    training_tracking.configure(cfg.get("tracking", {}))
-    transport = args.transport or cfg.get("transport", "socket_sync").lower()
-    host = cfg.get("host", "localhost")
-    port = args.port or int(cfg.get("port", 8000))
 
-    if transport == 'socket_parallel':
-        from socket_server_parallel import ParallelRLSocketServer
-        settings = cfg.get('parallel', {})
-        server = ParallelRLSocketServer(host, port,
-            num_envs=args.num_envs if args.num_envs is not None else int(settings.get('num_envs', 1)),
-            rollout_steps=int(settings.get('rollout_steps', 2048)),
-            inference_batch_ms=float(settings.get('inference_batch_ms', 1)),
-            torch_threads=int(settings.get('torch_threads', 1)),
-            device=settings.get('device', 'cpu'))
+    cfg = load_config()
+    if args.games is None:
+        args.games = int(cfg.get("parallel", {}).get("num_envs", 1)) if args.no_game else 1
+    if not 1 <= args.games <= 32:
+        parser.error("--games must be between 1 and 32")
+    host = args.host or cfg.get("host", "localhost")
+    port = args.port if args.port is not None else int(cfg.get("port", 8000))
+    autostart = bool(cfg.get("autostart", True))
+
+    boss = normalize_encounter(args.boss) if args.boss else None
+
+    # Everything that touches the game needs the install; --no-game does not.
+    install = None
+    if not args.no_game or args.dry_run:
         try:
-            asyncio.run(server.start())
+            install = game_module.GameInstall(
+                game_module.resolve_game_dir(args.game_dir or cfg.get("game_dir")))
+        except game_module.GameNotFound as e:
+            if args.no_game or args.dry_run:
+                print(f"[Launcher] {e}")
+            else:
+                print(f"[Launcher] {e}")
+                sys.exit(1)
+
+    if install is not None:
+        report(install, host, port, autostart)
+
+    if args.check_proton:
+        if install is None:
+            print("[Launcher] Cannot check Proton without finding the game.")
+            sys.exit(1)
+        print("[Launcher] Checking the Proton chain (this runs cmd.exe, not the game)...")
+        ok, detail = game_module.proton_smoke_test(
+            install, args.compat_data_path, args.proton)
+        print(f"[Launcher] Proton chain: {'OK' if ok else 'FAILED'} - {detail}")
+        sys.exit(0 if ok else 1)
+
+    if args.dry_run:
+        current_port = current_eval = None
+        eval_value = "true" if args.eval_mode else "false"
+        if install is not None:
+            config = ModConfig(install.plugin_config)
+            current = config.read("Connection", "Port")
+            current_port = None if current is None else current.strip()
+            current = config.read("Training", "EvalMode")
+            current_eval = None if current is None else current.strip().lower()
+        if install is not None:
+            try:
+                mode = (args.launch_mode if args.launch_mode != "auto"
+                        else install.default_launch_mode())
+                prefixes = game_prefixes(install, mode, args.games, args.compat_data_path)
+            except game_module.GameNotFound as e:
+                mode = None
+                print(f"[Launcher] Cannot launch: {e}")
+            if mode:
+                print(f"[Launcher] Would launch {args.games} game(s) via: {mode}")
+                for n, prefix in enumerate(prefixes, 1):
+                    line = f"[Launcher]   Game {n}: log {game_log(n)}"
+                    if prefix is not None:
+                        copied = n > 1 and not prefix.is_dir()
+                        line += f", prefix {prefix}{' (to be copied from game 1)' if copied else ''}"
+                    print(line)
+            print("[Launcher] Would set: " + (", ".join(
+                filter(None, [
+                    f"TargetBoss={boss}" if boss else None,
+                    f"Port={port}" if current_port != str(port) else None,
+                    f"EvalMode={eval_value}" if current_eval != eval_value else None,
+                    f"StepInterval={args.step_interval}" if args.step_interval is not None else None,
+                    f"Speed={args.game_speed}" if args.game_speed is not None else None,
+                ])) or "nothing"))
+        return
+
+    if install is not None:
+        apply_mod_config(install, boss, port, args.eval_mode, args.step_interval, args.game_speed)
+        warn_about_setup(install, autostart)
+    elif boss is not None:
+        print("[Launcher] WARNING: could not find the game, so --boss was not applied. "
+              "Set TargetBoss in silksongrl.cfg yourself.")
+
+    server = TrainingServer(cfg, host, port, args.games)
+    description = f"trainer on {host}:{port} for {args.games} game(s)"
+
+    if args.no_game:
+        print(f"[Launcher] Starting {description}")
+        print("[Launcher] Start the game yourself; the mod will connect here. Load a save and press P, "
+              f"or add {AUTOSTART_ARG} to the game's launch options to start training on its own.")
+        try:
+            server.run()
         except KeyboardInterrupt:
-            pass
-    elif transport == "socket_sync":
-        run_socket_sync(host, port)
-    elif transport == "socket_async":
-        run_socket_async(host, port)
-    else:
-        print(f"[Launcher] Unknown transport '{transport}'. Expected socket_sync, socket_async or socket_parallel.")
+            print("\n[Launcher] Interrupted, shutting down.")
+        return
+
+    try:
+        mode = args.launch_mode if args.launch_mode != "auto" else install.default_launch_mode()
+        prefixes = game_prefixes(install, mode, args.games, args.compat_data_path)
+    except game_module.GameNotFound as e:
+        print(f"[Launcher] {e}")
         sys.exit(1)
+    if mode == "proton" and not create_missing_prefixes(prefixes):
+        sys.exit(1)
+
+    # Daemon thread so the accept loop does not hold the process open once the games are gone.
+    thread = threading.Thread(target=server.run, name="rl-server", daemon=True)
+    print(f"[Launcher] Starting {description}")
+    thread.start()
+
+    if not server.wait_until_listening(thread, timeout=30):
+        print("[Launcher] Server did not start within 30s, giving up.")
+        sys.exit(1)
+
+    game_args = [AUTOSTART_ARG] if autostart else []
+    processes = {}
+    try:
+        for n, prefix in enumerate(prefixes, 1):
+            log_file = game_log(n)
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            # Last run's log would read as this game having loaded already
+            log_file.unlink(missing_ok=True)
+            print(f"[Launcher] Starting game {n} of {args.games}, logging to {log_file}")
+            processes[n] = game_module.launch(install, mode=mode, game_args=game_args,
+                                              compat_data_path=prefix, proton=args.proton,
+                                              log_file=log_file,
+                                              env={"SILKSONGRL_WORKER_ID": str(n - 1)})
+            # Waiting also staggers the games, which share BepInEx's startup cache
+            loaded = wait_for_mod(n, processes[n], log_file, install.needs_proton)
+            if not loaded and not processes[n].is_running:
+                del processes[n]  # wait_for_mod has reported it
+
+        if processes:
+            print("[Launcher] Waiting for the games to exit (Ctrl-C to stop the server).")
+        while processes:
+            for n in [n for n, p in processes.items() if not p.is_running]:
+                print(f"[Launcher] Game {n} exited.")
+                del processes[n]
+            time.sleep(1.0)
+        print("[Launcher] No games left running, shutting down.")
+    except game_module.GameNotFound as e:
+        print(f"[Launcher] {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("\n[Launcher] Interrupted, shutting down.")
+        # Leave the games running: killing one mid-episode while the save file is being
+        # written is not worth the risk.
+        if any(p.is_running for p in processes.values()):
+            print("[Launcher] The games are still running; close them when you are ready.")
+    finally:
+        # Lets an update in progress finish and writes out the last metrics
+        server.stop()
+        thread.join(timeout=60)
 
 
 if __name__ == "__main__":
     main()
-

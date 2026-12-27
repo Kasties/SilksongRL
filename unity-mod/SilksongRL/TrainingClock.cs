@@ -7,6 +7,7 @@ namespace SilksongRL
     // combat/animation updates between observations. Actual speed is CPU-bound.
     public sealed class TrainingClock
     {
+        private const float MAX_SPEED = 8f;
         public bool Active { get; private set; }
         public bool Waiting { get; private set; }
         private float originalScale, originalMaximumDelta, speed;
@@ -21,7 +22,7 @@ namespace SilksongRL
             originalVSync = QualitySettings.vSyncCount;
             originalFrameRate = Application.targetFrameRate;
             originalBackground = Application.runInBackground;
-            speed = Mathf.Clamp(trainingSpeed, 1f, 8f);
+            speed = Mathf.Clamp(trainingSpeed, 1f, MAX_SPEED);
             Active = true;
             Application.runInBackground = true;
             QualitySettings.vSyncCount = 0;
@@ -42,6 +43,12 @@ namespace SilksongRL
             if (!Active) return;
             Waiting = false;
             Time.timeScale = speed;
+        }
+
+        // The boss's entrance has nothing to act on or learn from.
+        public void FastForward()
+        {
+            if (Active && !Waiting) Time.timeScale = MAX_SPEED;
         }
 
         public void MaintainPause()

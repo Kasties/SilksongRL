@@ -1,0 +1,327 @@
+using System;
+using System.Reflection;
+using BepInEx;
+using BepInEx.Bootstrap;
+using UnityEngine;
+
+namespace SilksongRL
+{
+    /// <summary>
+    /// Bridge to the savestate loader of the Silksong DebugMod.
+    ///
+    /// ATTRIBUTION / SOURCE
+    /// --------------------
+    /// Everything this class touches belongs to DebugMod, not to SilksongRL:
+    ///   Repository: https://github.com/hk-speedrunning/Silksong.DebugMod  (MIT licensed)
+    ///   Plugin GUID: io.github.hk-speedrunning.debugmod
+    ///   Verified against DebugMod 1.1.2
+    ///
+    /// The specific members we use, and where they live in that repository:
+    ///   SaveStates/SaveStateManager.cs
+    ///     public static void LoadState(SaveState state)   -- starts the load coroutine
+    ///   SaveStates/SaveState.cs
+    ///     internal SaveState()                            -- parameterless, non-public
+    ///     public SaveStateData data                       -- the serialized payload
+    ///     public bool IsSet()                             -- false unless saveStateIdentifier is set
+    ///     public static SaveState loadingSavestate { get; } -- non-null while a load is in flight
+    ///   SaveStates/SaveState.cs, nested type SaveStateData
+    ///     internal SaveStateData()                        -- parameterless, non-public
+    ///     public void AfterDeserialize()                  -- rebuilds customData from customDataList
+    ///     public string saveStateIdentifier
+    ///     public PlayerData savedPd / public SceneData savedSd -- the world state, used by AutoStart
+    ///   SaveStates/SaveStateManager.cs, for using the player's own savestates (read only)
+    ///     public static SaveState GetQuickState() / GetFileState(int page, int slot) / int NumPages
+    /// </summary>
+    internal static class DebugModSaveStates
+    {
+        internal const string DebugModGuid = "io.github.hk-speedrunning.debugmod";
+
+        private static bool initialized;
+
+        private static Type saveStateType;
+        private static Type saveStateDataType;
+        private static MethodInfo loadStateMethod;
+        private static PropertyInfo loadingSavestateProperty;
+        private static MethodInfo isSetMethod;
+        private static MethodInfo afterDeserializeMethod;
+        private static FieldInfo dataField;
+        private static FieldInfo identifierField;
+        private static FieldInfo savedPdField;
+        private static FieldInfo savedSdField;
+        private static FieldInfo sceneField;
+        private static MethodInfo getQuickStateMethod;
+        private static MethodInfo getFileStateMethod;
+        private static PropertyInfo pageCountProperty;
+        private const int StatesPerPage = 10;
+
+        /// <summary>True when DebugMod is present and every member we need was resolved.</summary>
+        public static bool IsAvailable { get; private set; }
+
+        /// <summary>
+        /// Resolves the DebugMod members. Safe to call repeatedly; only the first call does work.
+        /// Call this after all plugins have loaded (scene load is late enough), not from Awake.
+        /// </summary>
+        public static void Initialize()
+        {
+            if (initialized) return;
+            initialized = true;
+
+            try
+            {
+                PluginInfo info;
+                if (!Chainloader.PluginInfos.TryGetValue(DebugModGuid, out info) || info?.Instance == null)
+                {
+                    Fail("DebugMod is not loaded");
+                    return;
+                }
+
+                Assembly asm = info.Instance.GetType().Assembly;
+
+                Type managerType = asm.GetType("DebugMod.SaveStates.SaveStateManager");
+                saveStateType = asm.GetType("DebugMod.SaveStates.SaveState");
+
+                if (managerType == null || saveStateType == null)
+                {
+                    Fail("could not find DebugMod's savestate types");
+                    return;
+                }
+
+                // SaveStateData is a public class nested inside SaveState.
+                saveStateDataType = saveStateType.GetNestedType("SaveStateData", BindingFlags.Public);
+
+                loadStateMethod = managerType.GetMethod("LoadState",
+                    BindingFlags.Public | BindingFlags.Static, null, new[] { saveStateType }, null);
+                loadingSavestateProperty = saveStateType.GetProperty("loadingSavestate",
+                    BindingFlags.Public | BindingFlags.Static);
+                isSetMethod = saveStateType.GetMethod("IsSet",
+                    BindingFlags.Public | BindingFlags.Instance);
+                dataField = saveStateType.GetField("data",
+                    BindingFlags.Public | BindingFlags.Instance);
+
+                if (saveStateDataType != null)
+                {
+                    afterDeserializeMethod = saveStateDataType.GetMethod("AfterDeserialize",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    identifierField = saveStateDataType.GetField("saveStateIdentifier",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    savedPdField = saveStateDataType.GetField("savedPd",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    savedSdField = saveStateDataType.GetField("savedSd",
+                        BindingFlags.Public | BindingFlags.Instance);
+                }
+
+                if (saveStateDataType == null || loadStateMethod == null || loadingSavestateProperty == null ||
+                    isSetMethod == null || dataField == null || afterDeserializeMethod == null ||
+                    identifierField == null)
+                {
+                    Fail("DebugMod's savestate API does not look the way we expect (version mismatch?)");
+                    return;
+                }
+
+                // Optional: only using the player's own savestates needs these
+                sceneField = saveStateDataType.GetField("saveScene");
+                getQuickStateMethod = managerType.GetMethod("GetQuickState");
+                getFileStateMethod = managerType.GetMethod("GetFileState");
+                pageCountProperty = managerType.GetProperty("NumPages");
+
+                IsAvailable = true;
+                RLManager.StaticLogger?.LogInfo($"[SaveStates] Hooked DebugMod savestate loader (version {info.Metadata.Version})");
+            }
+            catch (Exception e)
+            {
+                Fail($"error hooking DebugMod: {e.Message}");
+            }
+        }
+
+        private static void Fail(string reason)
+        {
+            IsAvailable = false;
+            RLManager.StaticLogger?.LogError(
+                $"[SaveStates] {reason}. Episodes cannot reset, so training is unavailable.");
+        }
+
+        /// <summary>
+        /// True while DebugMod is loading a savestate. Goes false once the load has fully finished,
+        /// so this is the signal to wait on rather than guessing with a fixed delay.
+        /// </summary>
+        public static bool IsLoading
+        {
+            get
+            {
+                if (!IsAvailable) return false;
+                try
+                {
+                    return loadingSavestateProperty.GetValue(null, null) != null;
+                }
+                catch (Exception e)
+                {
+                    Fail($"error reading loadingSavestate: {e.Message}");
+                    return false;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Builds a DebugMod SaveState from our own JSON, without going near DebugMod's savestate
+        /// store. The JSON is the same shape DebugMod writes to disk, so a state recorded in game
+        /// can be copied straight into savestates/ and used here.
+        ///
+        /// Both constructors involved are non-public (but parameterless), hence Activator with
+        /// nonPublic: true. We populate with FromJsonOverwrite rather than FromJson so Unity never
+        /// has to construct the type itself.
+        ///
+        /// The returned object is opaque to us - pass it back to TryLoad.
+        /// </summary>
+        public static bool TryBuildState(string json, out object state)
+        {
+            state = null;
+            if (!IsAvailable) return false;
+
+            try
+            {
+                object data = Activator.CreateInstance(saveStateDataType, nonPublic: true);
+                JsonUtility.FromJsonOverwrite(json, data);
+
+                // Rebuilds the customData dictionary from the serialized "key:::value" list.
+                afterDeserializeMethod.Invoke(data, null);
+
+                string identifier = identifierField.GetValue(data) as string;
+                if (string.IsNullOrEmpty(identifier))
+                {
+                    RLManager.StaticLogger?.LogError(
+                        "[SaveStates] Savestate JSON has no \"saveStateIdentifier\". DebugMod treats such a " +
+                        "state as unset and refuses to load it - give it any non-empty name.");
+                    return false;
+                }
+
+                object built = Activator.CreateInstance(saveStateType, nonPublic: true);
+                dataField.SetValue(built, data);
+
+                if (!(bool)isSetMethod.Invoke(built, null))
+                {
+                    RLManager.StaticLogger?.LogError("[SaveStates] Built savestate reports itself as unset");
+                    return false;
+                }
+
+                state = built;
+                return true;
+            }
+            catch (Exception e)
+            {
+                Fail($"error building savestate from JSON: {e.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Asks DebugMod to load a state previously built by TryBuildState.
+        ///
+        /// Returns false when the request was refused, which DebugMod does while the hero is
+        /// transitioning or while another load is already running (see SaveStateManager.LoadLockout).
+        /// The caller should retry on a later frame rather than assuming success.
+        /// </summary>
+        public static bool TryLoad(object state)
+        {
+            if (!IsAvailable || state == null) return false;
+
+            try
+            {
+                loadStateMethod.Invoke(null, new[] { state });
+
+                // LoadState is a no-op when DebugMod refuses, so the only way to know whether it
+                // took is to check whether a load is now in flight.
+                return IsLoading;
+            }
+            catch (Exception e)
+            {
+                Fail($"error loading savestate: {e.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Copies of the PlayerData and SceneData inside a built state.
+        ///
+        /// Copies because the game takes ownership of whatever it is given (GameManager.SetLoadedGameData
+        /// makes it PlayerData.instance) and mutates it during play. Handing over the savestate's own
+        /// objects would corrupt the state every later reset restores from. The JSON round trip is the
+        /// same way DebugMod copies them.
+        /// </summary>
+        public static bool TryGetWorldData(object state, out PlayerData playerData, out SceneData sceneData)
+        {
+            playerData = null;
+            sceneData = null;
+            if (!IsAvailable || state == null || savedPdField == null || savedSdField == null)
+                return false;
+
+            try
+            {
+                object data = dataField.GetValue(state);
+                PlayerData pd = data == null ? null : savedPdField.GetValue(data) as PlayerData;
+                SceneData sd = data == null ? null : savedSdField.GetValue(data) as SceneData;
+                if (pd == null || sd == null)
+                    return false;
+
+                playerData = JsonUtility.FromJson<PlayerData>(JsonUtility.ToJson(pd));
+                sceneData = JsonUtility.FromJson<SceneData>(JsonUtility.ToJson(sd));
+                return true;
+            }
+            catch (Exception e)
+            {
+                RLManager.StaticLogger?.LogError($"[SaveStates] Could not copy the savestate's world data: {e.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>The player's quickslot, or null if it is empty.</summary>
+        public static object GetQuickState()
+        {
+            return SetOrNull(getQuickStateMethod, null);
+        }
+
+        /// <summary>
+        /// One of the player's saved slots, or null if it is empty. index is page * 10 + slot, or -1
+        /// for the last one saved in the given scene.
+        /// </summary>
+        public static object GetFileState(int index, string scene)
+        {
+            if (!IsAvailable || pageCountProperty == null) return null;
+            int count = (int)pageCountProperty.GetValue(null, null) * StatesPerPage;
+            if (index >= 0) return index < count ? FileState(index) : null;
+            if (string.IsNullOrEmpty(scene) || sceneField == null) return null;
+            for (index = count - 1; index >= 0; index--)
+            {
+                object state = FileState(index);
+                if (state != null && (string)sceneField.GetValue(dataField.GetValue(state)) == scene) return state;
+            }
+            return null;
+        }
+
+        private static object FileState(int index)
+        {
+            return SetOrNull(getFileStateMethod, new object[] { index / StatesPerPage, index % StatesPerPage });
+        }
+
+        private static object SetOrNull(MethodInfo getter, object[] arguments)
+        {
+            if (!IsAvailable || getter == null) return null;
+            object state = getter.Invoke(null, arguments);
+            return state != null && (bool)isSetMethod.Invoke(state, null) ? state : null;
+        }
+
+        /// <summary>Name stored in a built state, for logging.</summary>
+        public static string GetStateName(object state)
+        {
+            if (!IsAvailable || state == null) return null;
+            try
+            {
+                object data = dataField.GetValue(state);
+                return data == null ? null : identifierField.GetValue(data) as string;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+}

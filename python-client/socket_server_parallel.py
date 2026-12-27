@@ -1,4 +1,8 @@
-"""Protocol v3: one observation/transition exchange per decision, many games."""
+"""Protocol v4: one observation/transition exchange per decision, many games.
+
+Every message is JSON except a step, which is raw little-endian numbers: STEP_HEADER,
+the transition the last action led to as JSON (may be empty), then the observation as float32.
+"""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -12,12 +16,18 @@ import rl_core
 from parallel_training import ParallelCollector
 import training_tracking
 
+PROTOCOL_VERSION = 4
+STEP = 3
+# Sequence number, flags, game seconds since the last step, transition length in bytes
+STEP_HEADER = struct.Struct('<iBfi')
+EPISODE_START = 1
+
 HEARTBEAT_SECONDS = 5  # Must stay below the mod's 30 second read timeout.
 
 
 class ParallelRLSocketServer:
     def __init__(self, host='localhost', port=8000, num_envs=1, rollout_steps=2048,
-                 inference_batch_ms=1.0, torch_threads=1, device='cpu'):
+                 inference_batch_ms=1.0, torch_threads=1, device='auto'):
         if not 1 <= num_envs <= 32 or rollout_steps < 2:
             raise ValueError('Expected 1-32 workers and at least two rollout steps')
         if not 0 <= inference_batch_ms <= 20 or torch_threads < 1:
@@ -42,11 +52,13 @@ class ParallelRLSocketServer:
     async def compute(self, function, *args):
         return await asyncio.get_running_loop().run_in_executor(self.executor, function, *args)
 
-    async def start(self):
+    async def start(self, on_listening=None):
         self.dispatcher = asyncio.create_task(self.dispatch())
         self.server = await asyncio.start_server(self.handle_client, self.host, self.port)
         print(f'[Parallel] Listening on {self.host}:{self.port}; {self.num_envs} worker(s), '
               f'{self.rollout_steps} target transitions/update', flush=True)
+        if on_listening:
+            on_listening()
         try:
             async with self.server:
                 await self.server.serve_forever()
@@ -72,10 +84,24 @@ class ParallelRLSocketServer:
         if not 1 <= size <= 4 * 1024 * 1024:
             raise ValueError('Invalid message size')
         data = await reader.readexactly(size)
+        if data[0] == STEP:
+            return STEP, ParallelRLSocketServer.parse_step(data)
         payload = json.loads(data[1:])
         if not isinstance(payload, dict):
             raise ValueError('Expected a JSON object')
         return data[0], payload
+
+    @staticmethod
+    def parse_step(data):
+        start = 1 + STEP_HEADER.size
+        if len(data) < start:
+            raise ValueError('Truncated step')
+        sequence, flags, game_seconds, length = STEP_HEADER.unpack_from(data, 1)
+        if length < 0 or start + length > len(data) or (len(data) - start - length) % 4:
+            raise ValueError('Malformed step')
+        return {'sequence': sequence, 'episode_start': bool(flags & EPISODE_START), 'game_seconds': game_seconds,
+                'transition': json.loads(data[start:start + length]) if length else None,
+                'state': np.frombuffer(data, dtype='<f4', offset=start + length)}
 
     @staticmethod
     async def send(writer, kind, payload):
@@ -87,10 +113,9 @@ class ParallelRLSocketServer:
         response = rl_core.initialize_model(payload['observation_size'], payload['boss_name'],
             payload['action_space_shape'], payload.get('observation_type', 'vector'),
             payload.get('vector_obs_size'), payload.get('visual_width', 0),
-            payload.get('visual_height', 0), payload.get('reward_parameters'),
-            payload.get('outcome_version', 0), device=self.device, start_tracking=False)
+            payload.get('visual_height', 0), payload.get('visual_frames', 0), device=self.device)
         self.collector = ParallelCollector(rl_core.model, self.num_envs, self.rollout_steps,
-            f'models/{rl_core.normalize_boss_name(payload["boss_name"])}/checkpoint.zip')
+            rl_core.checkpoint_path_for(payload['boss_name']))
         model = self.collector.model
         metadata = {key: value for key, value in payload.items() if key != 'worker_id'}
         metadata.update({'boss': payload['boss_name'], 'num_envs': self.num_envs,
@@ -103,13 +128,13 @@ class ParallelRLSocketServer:
         return response
 
     async def register(self, payload, writer):
-        if payload.get('protocol_version') != 3:
-            raise ValueError('This trainer requires mod protocol v3. Rebuild and install the mod.')
+        if payload.get('protocol_version') != PROTOCOL_VERSION:
+            raise ValueError(f'This trainer requires mod protocol v{PROTOCOL_VERSION}. Rebuild and install the mod.')
         worker = int(payload.get('worker_id', 0))
         if not 0 <= worker < self.num_envs:
             raise ValueError(f'Worker ID must be between 0 and {self.num_envs - 1}')
         keys = ('boss_name', 'observation_size', 'action_space_shape', 'observation_type',
-                'vector_obs_size', 'visual_width', 'visual_height', 'reward_parameters',
+                'vector_obs_size', 'visual_width', 'visual_height', 'visual_frames', 'reward_parameters',
                 'step_interval', 'outcome_version', 'eval_mode')
         signature = {key: payload.get(key) for key in keys}
         async with self.init_lock:
@@ -127,7 +152,7 @@ class ParallelRLSocketServer:
                 response = {'initialized': True, 'checkpoint_loaded': True,
                     'boss_name': payload['boss_name'], 'observation_size': payload['observation_size']}
             self.clients[worker] = writer
-            response.update({'protocol_version': 3, 'worker_id': worker, 'num_envs': self.num_envs})
+            response.update({'protocol_version': PROTOCOL_VERSION, 'worker_id': worker, 'num_envs': self.num_envs})
             print(f'[Parallel] Worker {worker} connected ({len(self.clients)}/{self.num_envs})', flush=True)
             return worker, response
 
@@ -143,7 +168,7 @@ class ParallelRLSocketServer:
             await self.send(writer, 10, response)
             while True:
                 kind, payload = await self.receive(reader)
-                if kind != 3 or payload.get('sequence') != sequence:
+                if kind != STEP or payload.get('sequence') != sequence:
                     raise ValueError('Expected STEP with the next sequence number')
                 if self.failure:
                     raise ValueError(self.failure)
@@ -194,6 +219,7 @@ class ParallelRLSocketServer:
     def abandon(self, worker):
         self.waiting.pop(worker, None)
         self.collector.abandon(worker)
+        rl_core.forget(worker)
 
     def fail(self, reason):
         if self.failure:
@@ -211,12 +237,12 @@ class ParallelRLSocketServer:
                 continue  # The worker disconnected before this batch started.
             if worker in self.waiting:
                 raise ValueError('Duplicate outstanding worker request')
-            state = np.asarray(payload['state'], dtype=np.float32)
+            state = payload['state']
             if state.shape != (rl_core.obs_dim,) or not np.isfinite(state).all():
                 raise ValueError('Observation has the wrong shape or non-finite values')
-            observation = rl_core._convert_to_obs(state)
+            observation = rl_core.observe(worker, state, payload['episode_start'])
             transition = payload.get('transition')
-            game_seconds = float(payload.get('game_seconds', 0))
+            game_seconds = payload['game_seconds']
             if not math.isfinite(game_seconds) or game_seconds < 0:
                 raise ValueError('Invalid simulated duration')
             if self.eval_mode:

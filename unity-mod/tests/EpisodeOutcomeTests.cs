@@ -22,13 +22,15 @@ public class HealthManager
 }
 namespace SilksongRL
 {
-    public interface IBossEncounter { bool IsHeroStuck(HeroController hero); }
+    public interface IBossEncounter { bool IsHeroStuck(HeroController hero); bool StartFight(HealthManager boss); }
     public class TestLogger { public void LogInfo(string message) {} public void LogWarning(string message) {} }
     public static class RLManager { public static TestLogger StaticLogger = new TestLogger(); }
 }
 class EpisodeOutcomeTests : IBossEncounter
 {
     public bool IsHeroStuck(HeroController hero) { return false; }
+    static bool fightStarted = true;
+    public bool StartFight(HealthManager boss) { return fightStarted; }
     static void Check(bool value, string scenario)
     {
         if (!value) throw new Exception(scenario);
@@ -106,5 +108,42 @@ class EpisodeOutcomeTests : IBossEncounter
         manager = Armed(hero, boss);
         manager.UpdateEpisodeState(hero, boss, loading: true);
         Check(manager.CurrentState == TrainingEpisodeManager.EpisodeState.Interrupted, "manual reload is not a combat result");
+
+        // A run starts by loading the fight, even from beside a live boss
+        Time.unscaledTime = 0;
+        manager = new TrainingEpisodeManager(new EpisodeOutcomeTests());
+        int loads = 0, waits = 0, completed = 0;
+        string failure = null;
+        bool accept = false;
+        manager.OnRequestReset = () => { loads++; return accept; };
+        manager.OnWaitingForFight = () => waits++;
+        manager.OnResetComplete = () => completed++;
+        manager.OnResetFailed = reason => failure = reason;
+        manager.StartWithReset(boss);
+        Check(manager.HandleResetSequence(hero, boss) && loads == 1, "a run starts by loading the savestate");
+        Time.unscaledTime = 0.1f;
+        manager.HandleResetSequence(hero, null);
+        Time.unscaledTime = 0.3f;
+        accept = true;
+        Check(manager.HandleResetSequence(hero, boss) && loads == 2 && completed == 0, "a refused load is retried, not mistaken for a finished one");
+        manager.HandleResetSequence(hero, null, loading: true);
+        fightStarted = false;
+        Time.unscaledTime = 5;
+        Check(manager.HandleResetSequence(hero, nextBoss) && waits == 1 && loads == 2, "the reset waits for the boss's entrance without loading again");
+        fightStarted = true;
+        Check(!manager.HandleResetSequence(hero, nextBoss) && completed == 1, "the fight starts once the entrance is over");
+
+        manager.StartWithReset(boss);
+        loads = 0;
+        manager.HandleResetSequence(hero, boss);
+        for (int i = 0; i < 3; i++)
+        {
+            Time.unscaledTime += 16;
+            manager.HandleResetSequence(hero, null);
+        }
+        Check(loads == 4 && failure == null, "a stalled load is retried three times");
+        Time.unscaledTime += 16;
+        manager.HandleResetSequence(hero, null);
+        Check(failure != null && loads == 4, "a reset that keeps stalling stops the run");
     }
 }
